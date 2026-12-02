@@ -1,0 +1,33 @@
+workflows:
+  ios-prototype:
+    name: Nomoredupes iOS Prototype
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+      vars:
+        SUPABASE_URL: ""
+        SUPABASE_ANON_KEY: ""
+        ONEDRIVE_CLIENT_ID: ""
+        ONEDRIVE_REDIRECT_URI: "nomoredupes://auth"
+    scripts:
+      - name: Get Flutter dependencies
+        script: flutter pub get
+      - name: Run unit tests
+        script: flutter test
+      - name: Install CocoaPods dependencies
+        script: |
+          cd ios
+          pod install
+      - name: Build iOS (unsigned prototype)
+        script: |
+          flutter build ios --release --no-codesign \
+            --dart-define=SUPABASE_URL=$SUPABASE_URL \
+            --dart-define=SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY \
+            --dart-define=ONEDRIVE_CLIENT_ID=$ONEDRIVE_CLIENT_ID \
+            --dart-define=ONEDRIVE_REDIRECT_URI=$ONEDRIVE_REDIRECT_URI
+    artifacts:
+      - build/ios/iphoneos/*.app
+      - build/ios/ipa/*.ipa
