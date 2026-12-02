@@ -3,10 +3,20 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'core/dedup_engine.dart';
 import 'models/media_fingerprint.dart';
+import 'services/local_cache_service.dart';
+import 'services/media_fingerprinter.dart';
+import 'services/onedrive_service.dart';
+import 'services/photo_library_service.dart';
+import 'services/supabase_index_service.dart';
+import 'services/sync_orchestrator.dart';
 
 const _supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const _supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
 const _onedriveClientId = String.fromEnvironment('ONEDRIVE_CLIENT_ID');
+const _onedriveRedirectUri = String.fromEnvironment(
+  'ONEDRIVE_REDIRECT_URI',
+  defaultValue: 'nomoredupes://auth',
+);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -42,21 +52,302 @@ class PrototypeDashboardPage extends StatefulWidget {
 
 class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
   final _engine = const DedupEngine();
-  late List<DedupEvaluation> _evaluations;
-  final Set<String> _selectedForDeletion = {};
+  final _cache = LocalCacheService();
+  final _photoLibrary = PhotoLibraryService();
 
-  bool get _isSimulationMode =>
-      _supabaseUrl.isEmpty ||
-      _supabaseAnonKey.isEmpty ||
-      _onedriveClientId.isEmpty;
+  late final OneDriveService _oneDrive;
+  late final SyncOrchestrator _orchestrator;
+
+  List<DedupEvaluation> _evaluations = [];
+  final Set<String> _selectedForDeletion = {};
+  DedupStatus? _activeFilter;
+
+  bool _isBusy = false;
+  bool _oneDriveSignedIn = false;
+  SyncProgress? _progress;
+
+  bool get _hasCloudCredentials =>
+      _supabaseUrl.isNotEmpty &&
+      _supabaseAnonKey.isNotEmpty &&
+      _onedriveClientId.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
-    _evaluations = _runSimulatedScan();
+    _oneDrive = OneDriveService(
+      clientId: _onedriveClientId,
+      redirectUri: _onedriveRedirectUri,
+    );
+    final supabaseIndex = _supabaseUrl.isNotEmpty && _supabaseAnonKey.isNotEmpty
+        ? SupabaseIndexService(Supabase.instance.client)
+        : null;
+
+    _orchestrator = SyncOrchestrator(
+      engine: _engine,
+      photoLibrary: _photoLibrary,
+      fingerprinter: MediaFingerprinter(engine: _engine, cache: _cache),
+      cache: _cache,
+      oneDrive: _oneDrive.isConfigured ? _oneDrive : null,
+      supabaseIndex: supabaseIndex,
+    );
+
+    _checkOneDriveSession();
+    if (!_hasCloudCredentials) {
+      _evaluations = _buildSimulatedEvaluations();
+    }
   }
 
-  List<DedupEvaluation> _runSimulatedScan() {
+  Future<void> _checkOneDriveSession() async {
+    if (!_oneDrive.isConfigured) return;
+    final token = await _oneDrive.getAccessToken();
+    if (mounted) {
+      setState(() => _oneDriveSignedIn = token != null && token.isNotEmpty);
+    }
+  }
+
+  Future<void> _signInOneDrive() async {
+    try {
+      final ok = await _oneDrive.signInWithPkce();
+      if (!mounted) return;
+      setState(() => _oneDriveSignedIn = ok);
+      _showMessage(
+        ok ? 'Sesión iniciada en OneDrive.' : 'Inicio de sesión cancelado.',
+      );
+    } catch (e) {
+      _showMessage('Error autenticando OneDrive: $e');
+    }
+  }
+
+  Future<void> _runScan() async {
+    if (_isBusy) return;
+    setState(() {
+      _isBusy = true;
+      _selectedForDeletion.clear();
+      _progress = const SyncProgress(
+        processed: 0,
+        total: 1,
+        currentFileName: 'Preparando escaneo...',
+        stage: 'Iniciando',
+      );
+    });
+
+    try {
+      if (!_hasCloudCredentials) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        if (!mounted) return;
+        setState(() {
+          _evaluations = _buildSimulatedEvaluations();
+        });
+        _showMessage('Escaneo simulado completado.');
+      } else {
+        final results = await _orchestrator.scanLibrary(
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p);
+          },
+        );
+        if (!mounted) return;
+        setState(() => _evaluations = results);
+        _showMessage('Escaneo real completado: ${results.length} archivos.');
+      }
+    } catch (e) {
+      _showMessage('Error al escanear: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isBusy = false;
+          _progress = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _runUploadQueue() async {
+    final queue = SyncOrchestrator.selectUploadQueue(_evaluations);
+    if (queue.isEmpty || _isBusy) return;
+
+    setState(() {
+      _isBusy = true;
+      _progress = SyncProgress(
+        processed: 0,
+        total: queue.length,
+        currentFileName: queue.first.localMedia.fileName,
+        stage: 'Subiendo a OneDrive',
+      );
+    });
+
+    try {
+      if (!_hasCloudCredentials) {
+        final updated = List<DedupEvaluation>.from(_evaluations);
+        for (var i = 0; i < queue.length; i++) {
+          final item = queue[i];
+          if (mounted) {
+            setState(() {
+              _progress = SyncProgress(
+                processed: i + 1,
+                total: queue.length,
+                currentFileName: item.localMedia.fileName,
+                stage: 'Subiendo (simulación)',
+              );
+            });
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          final idx = updated.indexWhere(
+            (e) => e.localMedia.localAssetId == item.localMedia.localAssetId,
+          );
+          if (idx != -1) {
+            final remotePath = SyncOrchestrator.buildRemotePath(item.localMedia);
+            updated[idx] = DedupEvaluation(
+              localMedia: item.localMedia,
+              matchedCloudMedia: item.localMedia.copyWith(
+                onedriveItemId: 'sim-${item.localMedia.localAssetId}',
+                onedrivePath: '/$remotePath',
+              ),
+              status: DedupStatus.backedUpSafeToDelete,
+              reason: 'Subido e indexado en OneDrive (/$remotePath).',
+              hammingDistance: 0,
+              matchLayer: 'uploaded_now',
+            );
+          }
+        }
+        if (mounted) setState(() => _evaluations = updated);
+        _showMessage('${queue.length} archivo(s) subidos (simulación).');
+      } else {
+        final updated = await _orchestrator.processUploadQueue(
+          evaluations: _evaluations,
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p);
+          },
+        );
+        if (mounted) setState(() => _evaluations = updated);
+        _showMessage('${queue.length} archivo(s) subidos e indexados.');
+      }
+    } catch (e) {
+      _showMessage('Error subiendo cola: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isBusy = false;
+          _progress = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _deleteSelected() async {
+    if (_selectedForDeletion.isEmpty || _isBusy) return;
+    final ids = _selectedForDeletion.toList();
+
+    try {
+      if (!_hasCloudCredentials) {
+        setState(() {
+          _evaluations.removeWhere(
+            (e) => _selectedForDeletion.contains(e.localMedia.localAssetId),
+          );
+          _selectedForDeletion.clear();
+        });
+        _showMessage(
+          '${ids.length} archivo(s) enviados a "Eliminados recientemente" (simulación).',
+        );
+      } else {
+        final deleted = await _orchestrator.deleteVerifiedBatch(ids);
+        if (!mounted) return;
+        setState(() {
+          _evaluations.removeWhere(
+            (e) => deleted.contains(e.localMedia.localAssetId),
+          );
+          _selectedForDeletion.removeAll(deleted);
+        });
+        _showMessage(
+          '${deleted.length} archivo(s) movidos a "Eliminados recientemente".',
+        );
+      }
+    } catch (e) {
+      _showMessage('Error al eliminar por lotes: $e');
+    }
+  }
+
+  Future<void> _syncDelta() async {
+    if (!_hasCloudCredentials) {
+      _showMessage('Sync /delta simulado: índice en nube al día (0 cambios).');
+      return;
+    }
+    try {
+      final changes = await _orchestrator.syncOneDriveDelta();
+      _showMessage('Sync /delta completado: $changes cambio(s) procesados.');
+    } catch (e) {
+      _showMessage('Error en sync /delta: $e');
+    }
+  }
+
+  void _selectAllSafe() {
+    setState(() {
+      for (final e in _evaluations) {
+        if (e.status == DedupStatus.backedUpSafeToDelete) {
+          _selectedForDeletion.add(e.localMedia.localAssetId);
+        }
+      }
+    });
+  }
+
+  void _showDetailsSheet(DedupEvaluation eval) {
+    final local = eval.localMedia;
+    final cloud = eval.matchedCloudMedia;
+
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) {
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                local.fileName,
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 6),
+              Text(eval.reason),
+              const Divider(height: 24),
+              _DetailRow(
+                label: 'Archivo local',
+                value:
+                    '${local.width}×${local.height} · ${_formatMb(local.sizeBytes)} · '
+                    'EXIF: ${local.hasExif ? "Sí" : "No"} · ${local.qualityScore} pts',
+              ),
+              if (cloud != null) ...[
+                const SizedBox(height: 8),
+                _DetailRow(
+                  label: 'En OneDrive',
+                  value:
+                      '${cloud.fileName} (${cloud.width}×${cloud.height} · '
+                      '${_formatMb(cloud.sizeBytes)} · ${cloud.qualityScore} pts)',
+                ),
+              ],
+              if (eval.matchLayer != null) ...[
+                const SizedBox(height: 8),
+                _DetailRow(
+                  label: 'Capa de detección',
+                  value:
+                      '${eval.matchLayer} (Hamming: ${eval.hammingDistance ?? "-"})',
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  void _showMessage(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  String _formatMb(int bytes) => '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+
+  List<DedupEvaluation> _buildSimulatedEvaluations() {
     final cloudIndex = [
       MediaFingerprint(
         localAssetId: 'cloud-1',
@@ -106,7 +397,6 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
     ];
 
     final localSamples = [
-      // 🟢 Exacto (SHA-256)
       MediaFingerprint(
         localAssetId: 'ph-asset-1',
         fileName: 'IMG_2025_001.HEIC',
@@ -120,7 +410,6 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         cameraModel: 'iPhone 15 Pro',
         capturedAt: DateTime(2025, 8, 10, 14, 30),
       ),
-      // 🟡 Original local superior vs copia WhatsApp en OneDrive
       MediaFingerprint(
         localAssetId: 'ph-asset-2',
         fileName: 'IMG_2025_playa_original.HEIC',
@@ -129,12 +418,11 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         width: 4032,
         height: 3024,
         sha256: 'ddd444',
-        phashPrimary: 0x1111111111111113, // Hamming = 1
+        phashPrimary: 0x1111111111111113,
         hasExif: true,
         cameraModel: 'iPhone 15 Pro',
         capturedAt: DateTime(2025, 8, 12, 17, 00),
       ),
-      // 🔵 Nuevo único
       MediaFingerprint(
         localAssetId: 'ph-asset-3',
         fileName: 'IMG_2025_nueva.HEIC',
@@ -147,7 +435,6 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         hasExif: true,
         capturedAt: DateTime(2025, 10, 1, 11, 20),
       ),
-      // 🟠 Similitud alta (Hamming 8) -> Revisar
       MediaFingerprint(
         localAssetId: 'ph-asset-4',
         fileName: 'IMG_2025_001_recorte.jpg',
@@ -156,10 +443,9 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         width: 2400,
         height: 1800,
         sha256: 'fff666',
-        phashPrimary: 0x0F0F0F0F0F0F00F0, // Hamming = 8
+        phashPrimary: 0x0F0F0F0F0F0F00F0,
         hasExif: false,
       ),
-      // 🟢 Video re-comprimido (misma duración ±0.5s y 3 keyframes cercanos)
       MediaFingerprint(
         localAssetId: 'ph-asset-5',
         fileName: 'VID_2025_cumple_WA.mp4',
@@ -181,104 +467,175 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         .toList();
   }
 
-  void _deleteSelectedSimulated() {
-    final count = _selectedForDeletion.length;
-    setState(() {
-      _evaluations.removeWhere(
-        (e) => _selectedForDeletion.contains(e.localMedia.localAssetId),
-      );
-      _selectedForDeletion.clear();
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '$count archivo(s) enviados a "Eliminados recientemente" (simulación).',
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    final safeCount = _evaluations
+    final safeItems = _evaluations
         .where((e) => e.status == DedupStatus.backedUpSafeToDelete)
-        .length;
-    final replaceCount = _evaluations
-        .where((e) => e.status == DedupStatus.superiorReplacementAvailable)
-        .length;
-    final newCount =
-        _evaluations.where((e) => e.status == DedupStatus.newUnique).length;
-    final reviewCount = _evaluations
-        .where((e) => e.status == DedupStatus.reviewRequired)
-        .length;
+        .toList();
+    final uploadQueue = SyncOrchestrator.selectUploadQueue(_evaluations);
+    final recoverableBytes = safeItems.fold<int>(
+      0,
+      (sum, e) => sum + e.localMedia.sizeBytes,
+    );
+
+    final visibleItems = _activeFilter == null
+        ? _evaluations
+        : _evaluations.where((e) => e.status == _activeFilter).toList();
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Nomoredupes · Prototipo'),
+        title: const Text('Nomoredupes'),
         actions: [
           IconButton(
-            tooltip: 'Re-escanear',
-            onPressed: () {
-              setState(() {
-                _selectedForDeletion.clear();
-                _evaluations = _runSimulatedScan();
-              });
-            },
+            tooltip: 'Sincronizar /delta OneDrive',
+            onPressed: _isBusy ? null : _syncDelta,
+            icon: const Icon(Icons.cloud_sync_outlined),
+          ),
+          IconButton(
+            tooltip: 'Escanear fototeca',
+            onPressed: _isBusy ? null : _runScan,
             icon: const Icon(Icons.refresh),
           ),
         ],
       ),
       body: Column(
         children: [
-          if (_isSimulationMode)
-            Container(
-              width: double.infinity,
-              color: Colors.amber.shade100,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: const Text(
-                'Modo Simulación activo (sin credenciales --dart-define de Supabase/OneDrive).',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+          Container(
+            width: double.infinity,
+            color: _hasCloudCredentials
+                ? Colors.blue.shade50
+                : Colors.amber.shade100,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _hasCloudCredentials
+                        ? 'Modo Real · Espacio liberable: ${_formatMb(recoverableBytes)}'
+                        : 'Modo Simulación · Espacio liberable: ${_formatMb(recoverableBytes)}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (_hasCloudCredentials && !_oneDriveSignedIn)
+                  TextButton(
+                    onPressed: _signInOneDrive,
+                    child: const Text('Conectar OneDrive'),
+                  ),
+              ],
+            ),
+          ),
+          if (_progress != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  LinearProgressIndicator(value: _progress!.fraction),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${_progress!.stage}: ${_progress!.currentFileName} (${_progress!.processed}/${_progress!.total})',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ],
               ),
             ),
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
               children: [
-                _StatusChip(
-                  label: '🟢 Seguros ($safeCount)',
-                  color: Colors.green.shade100,
+                FilterChip(
+                  label: Text('Todos (${_evaluations.length})'),
+                  selected: _activeFilter == null,
+                  onSelected: (_) => setState(() => _activeFilter = null),
                 ),
-                _StatusChip(
-                  label: '🟡 Mejor ($replaceCount)',
-                  color: Colors.amber.shade100,
+                const SizedBox(width: 8),
+                FilterChip(
+                  label: Text('🟢 Seguros (${safeItems.length})'),
+                  selected: _activeFilter == DedupStatus.backedUpSafeToDelete,
+                  onSelected: (_) => setState(
+                    () => _activeFilter = DedupStatus.backedUpSafeToDelete,
+                  ),
                 ),
-                _StatusChip(
-                  label: '🔵 Nuevos ($newCount)',
-                  color: Colors.blue.shade100,
+                const SizedBox(width: 8),
+                FilterChip(
+                  label: Text(
+                    '🟡 Mejor (${_evaluations.where((e) => e.status == DedupStatus.superiorReplacementAvailable).length})',
+                  ),
+                  selected:
+                      _activeFilter == DedupStatus.superiorReplacementAvailable,
+                  onSelected: (_) => setState(
+                    () => _activeFilter =
+                        DedupStatus.superiorReplacementAvailable,
+                  ),
                 ),
-                _StatusChip(
-                  label: '🟠 Revisar ($reviewCount)',
-                  color: Colors.orange.shade100,
+                const SizedBox(width: 8),
+                FilterChip(
+                  label: Text(
+                    '🔵 Nuevos (${_evaluations.where((e) => e.status == DedupStatus.newUnique).length})',
+                  ),
+                  selected: _activeFilter == DedupStatus.newUnique,
+                  onSelected: (_) =>
+                      setState(() => _activeFilter = DedupStatus.newUnique),
+                ),
+                const SizedBox(width: 8),
+                FilterChip(
+                  label: Text(
+                    '🟠 Revisar (${_evaluations.where((e) => e.status == DedupStatus.reviewRequired).length})',
+                  ),
+                  selected: _activeFilter == DedupStatus.reviewRequired,
+                  onSelected: (_) => setState(
+                    () => _activeFilter = DedupStatus.reviewRequired,
+                  ),
                 ),
               ],
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                if (uploadQueue.isNotEmpty)
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      onPressed: _isBusy ? null : _runUploadQueue,
+                      icon: const Icon(Icons.cloud_upload_outlined),
+                      label: Text('Subir cola (${uploadQueue.length})'),
+                    ),
+                  ),
+                if (uploadQueue.isNotEmpty && safeItems.isNotEmpty)
+                  const SizedBox(width: 8),
+                if (safeItems.isNotEmpty)
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _isBusy ? null : _selectAllSafe,
+                      icon: const Icon(Icons.done_all),
+                      label: const Text('Sel. seguros'),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
           Expanded(
             child: ListView.separated(
-              itemCount: _evaluations.length,
+              itemCount: visibleItems.length,
               separatorBuilder: (_, __) => const Divider(height: 1),
               itemBuilder: (context, index) {
-                final eval = _evaluations[index];
+                final eval = visibleItems[index];
                 final canDelete =
                     eval.status == DedupStatus.backedUpSafeToDelete;
                 final isSelected = _selectedForDeletion
                     .contains(eval.localMedia.localAssetId);
 
                 return ListTile(
+                  onTap: () => _showDetailsSheet(eval),
                   leading: CircleAvatar(
-                    backgroundColor: _statusColor(eval.status).withValues(alpha: 0.2),
+                    backgroundColor:
+                        _statusColor(eval.status).withValues(alpha: 0.18),
                     child: Icon(
                       eval.localMedia.mediaType == MediaType.video
                           ? Icons.videocam
@@ -288,7 +645,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
                   ),
                   title: Text(eval.localMedia.fileName),
                   subtitle: Text(
-                    '${eval.reason}\nCalidad local: ${eval.localMedia.qualityScore} pts',
+                    '${eval.reason}\n${_formatMb(eval.localMedia.sizeBytes)} · Calidad: ${eval.localMedia.qualityScore} pts',
                   ),
                   isThreeLine: true,
                   trailing: canDelete
@@ -306,7 +663,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
                             });
                           },
                         )
-                      : null,
+                      : const Icon(Icons.chevron_right),
                 );
               },
             ),
@@ -319,7 +676,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
               child: Padding(
                 padding: const EdgeInsets.all(12),
                 child: FilledButton.icon(
-                  onPressed: _deleteSelectedSimulated,
+                  onPressed: _isBusy ? null : _deleteSelected,
                   icon: const Icon(Icons.delete_outline),
                   label: Text(
                     'Liberar ${_selectedForDeletion.length} archivo(s) respaldados',
@@ -344,18 +701,27 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
   }
 }
 
-class _StatusChip extends StatelessWidget {
-  const _StatusChip({required this.label, required this.color});
+class _DetailRow extends StatelessWidget {
+  const _DetailRow({required this.label, required this.value});
 
   final String label;
-  final Color color;
+  final String value;
 
   @override
   Widget build(BuildContext context) {
-    return Chip(
-      label: Text(label),
-      backgroundColor: color,
-      side: BorderSide.none,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: Theme.of(context)
+              .textTheme
+              .labelMedium
+              ?.copyWith(fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 2),
+        Text(value),
+      ],
     );
   }
 }
