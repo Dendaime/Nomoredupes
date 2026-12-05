@@ -10,12 +10,14 @@ import 'services/google_drive_service.dart';
 import 'services/local_cache_service.dart';
 import 'services/media_fingerprinter.dart';
 import 'services/photo_library_service.dart';
+import 'services/smart_classifier.dart';
 import 'services/supabase_index_service.dart';
 import 'services/sync_orchestrator.dart';
 
 const _supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const _supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
 const _googleClientId = String.fromEnvironment('GOOGLE_CLIENT_ID');
+const _geminiApiKey = String.fromEnvironment('GEMINI_API_KEY');
 const _googleRedirectUri = String.fromEnvironment(
   'GOOGLE_REDIRECT_URI',
   defaultValue:
@@ -27,11 +29,11 @@ Future<void> main() async {
   if (_supabaseUrl.isNotEmpty && _supabaseAnonKey.isNotEmpty) {
     await Supabase.initialize(url: _supabaseUrl, anonKey: _supabaseAnonKey);
   }
-  runApp(const NomoredupesApp());
+  runApp(const UniAlbumApp());
 }
 
-class NomoredupesApp extends StatelessWidget {
-  const NomoredupesApp({super.key});
+class UniAlbumApp extends StatelessWidget {
+  const UniAlbumApp({super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -42,29 +44,39 @@ class NomoredupesApp extends StatelessWidget {
         colorSchemeSeed: const Color(0xFF1E8E3E),
         useMaterial3: true,
       ),
-      home: const PrototypeDashboardPage(),
+      home: const UniAlbumHomePage(),
     );
   }
 }
 
-class PrototypeDashboardPage extends StatefulWidget {
-  const PrototypeDashboardPage({super.key});
+class UniAlbumHomePage extends StatefulWidget {
+  const UniAlbumHomePage({super.key});
 
   @override
-  State<PrototypeDashboardPage> createState() => _PrototypeDashboardPageState();
+  State<UniAlbumHomePage> createState() => _UniAlbumHomePageState();
 }
 
-class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
+class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
   final _engine = const DedupEngine();
   final _cache = LocalCacheService();
   final _photoLibrary = PhotoLibraryService();
+  final _classifier = SmartClassifier(geminiApiKey: _geminiApiKey);
 
   late final GoogleDriveService _googleDrive;
   late final SyncOrchestrator _orchestrator;
+  SupabaseIndexService? _supabaseIndex;
+
+  // 0 = Dispositivo, 1 = En Drive
+  int _tabIndex = 0;
 
   List<DedupEvaluation> _evaluations = [];
-  final Set<String> _selectedForDeletion = {};
-  DedupStatus? _activeFilter;
+  List<MediaFingerprint> _driveItems = [];
+  final Map<String, MediaCategory> _categoriesByAssetId = {};
+  final Set<String> _selectedIds = {};
+
+  DedupStatus? _statusFilter;
+  MediaCategory? _categoryFilter;
+  String? _driveDateFilter; // formato 'YYYY/MM'
 
   bool _isBusy = false;
   bool _googleDriveSignedIn = false;
@@ -82,7 +94,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
       clientId: _googleClientId,
       redirectUri: _googleRedirectUri,
     );
-    final supabaseIndex = _supabaseUrl.isNotEmpty && _supabaseAnonKey.isNotEmpty
+    _supabaseIndex = _supabaseUrl.isNotEmpty && _supabaseAnonKey.isNotEmpty
         ? SupabaseIndexService(Supabase.instance.client)
         : null;
 
@@ -92,13 +104,28 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
       fingerprinter: MediaFingerprinter(engine: _engine, cache: _cache),
       cache: _cache,
       googleDrive: _googleDrive.isConfigured ? _googleDrive : null,
-      supabaseIndex: supabaseIndex,
+      supabaseIndex: _supabaseIndex,
     );
 
     _checkGoogleDriveSession();
     if (!_hasCloudCredentials) {
       _evaluations = _buildSimulatedEvaluations();
+      _classifyAllLocal(_evaluations);
     }
+  }
+
+  void _classifyAllLocal(List<DedupEvaluation> evals) {
+    for (final e in evals) {
+      _categoriesByAssetId.putIfAbsent(
+        e.localMedia.localAssetId,
+        () => _classifier.classifyHeuristic(e.localMedia),
+      );
+    }
+  }
+
+  MediaCategory _categoryOf(MediaFingerprint media) {
+    return _categoriesByAssetId[media.localAssetId] ??
+        _classifier.classifyHeuristic(media);
   }
 
   Future<void> _checkGoogleDriveSession() async {
@@ -126,7 +153,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
     if (_isBusy) return;
     setState(() {
       _isBusy = true;
-      _selectedForDeletion.clear();
+      _selectedIds.clear();
       _progress = const SyncProgress(
         processed: 0,
         total: 1,
@@ -137,11 +164,11 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
 
     try {
       if (!_hasCloudCredentials) {
-        await Future<void>.delayed(const Duration(milliseconds: 350));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
         if (!mounted) return;
-        setState(() {
-          _evaluations = _buildSimulatedEvaluations();
-        });
+        final sim = _buildSimulatedEvaluations();
+        _classifyAllLocal(sim);
+        setState(() => _evaluations = sim);
         _showMessage('Escaneo simulado completado.');
       } else {
         final results = await _orchestrator.scanLibrary(
@@ -149,6 +176,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
             if (mounted) setState(() => _progress = p);
           },
         );
+        _classifyAllLocal(results);
         if (!mounted) return;
         setState(() => _evaluations = results);
         _showMessage('Escaneo real completado: ${results.length} archivos.');
@@ -165,16 +193,38 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
     }
   }
 
-  Future<void> _runUploadQueue() async {
-    final queue = SyncOrchestrator.selectUploadQueue(_evaluations);
-    if (queue.isEmpty || _isBusy) return;
+  Future<void> _loadDriveItems() async {
+    if (_isBusy) return;
+    setState(() => _isBusy = true);
+    try {
+      if (_supabaseIndex == null) {
+        setState(() {
+          _driveItems = _evaluations
+              .where((e) => e.matchedCloudMedia != null)
+              .map((e) => e.matchedCloudMedia!)
+              .toList();
+        });
+      } else {
+        final items = await _supabaseIndex!.fetchAllCloudMedia();
+        if (mounted) setState(() => _driveItems = items);
+      }
+    } catch (e) {
+      _showMessage('Error cargando archivos de Drive: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  Future<void> _uploadSelected() async {
+    if (_selectedIds.isEmpty || _isBusy) return;
+    final idsToUpload = Set<String>.from(_selectedIds);
 
     setState(() {
       _isBusy = true;
       _progress = SyncProgress(
         processed: 0,
-        total: queue.length,
-        currentFileName: queue.first.localMedia.fileName,
+        total: idsToUpload.length,
+        currentFileName: 'Preparando subida...',
         stage: 'Subiendo a Google Drive',
       );
     });
@@ -182,51 +232,47 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
     try {
       if (!_hasCloudCredentials) {
         final updated = List<DedupEvaluation>.from(_evaluations);
-        for (var i = 0; i < queue.length; i++) {
-          final item = queue[i];
-          if (mounted) {
-            setState(() {
-              _progress = SyncProgress(
-                processed: i + 1,
-                total: queue.length,
-                currentFileName: item.localMedia.fileName,
-                stage: 'Subiendo (simulación)',
-              );
-            });
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 250));
-          final idx = updated.indexWhere(
-            (e) => e.localMedia.localAssetId == item.localMedia.localAssetId,
+        for (var i = 0; i < updated.length; i++) {
+          final item = updated[i];
+          if (!idsToUpload.contains(item.localMedia.localAssetId)) continue;
+          final remotePath = SyncOrchestrator.buildRemotePath(item.localMedia);
+          updated[i] = DedupEvaluation(
+            localMedia: item.localMedia,
+            matchedCloudMedia: item.localMedia.copyWith(
+              cloudItemId: 'sim-${item.localMedia.localAssetId}',
+              cloudPath: '/$remotePath',
+            ),
+            status: DedupStatus.backedUpSafeToDelete,
+            reason: 'Subido e indexado en Google Drive (/$remotePath).',
+            hammingDistance: 0,
+            matchLayer: 'uploaded_now',
           );
-          if (idx != -1) {
-            final remotePath = SyncOrchestrator.buildRemotePath(item.localMedia);
-            updated[idx] = DedupEvaluation(
-              localMedia: item.localMedia,
-              matchedCloudMedia: item.localMedia.copyWith(
-                cloudItemId: 'sim-${item.localMedia.localAssetId}',
-                cloudPath: '/$remotePath',
-              ),
-              status: DedupStatus.backedUpSafeToDelete,
-              reason: 'Subido e indexado en Google Drive (/$remotePath).',
-              hammingDistance: 0,
-              matchLayer: 'uploaded_now',
-            );
-          }
         }
-        if (mounted) setState(() => _evaluations = updated);
-        _showMessage('${queue.length} archivo(s) subidos (simulación).');
+        if (mounted) {
+          setState(() {
+            _evaluations = updated;
+            _selectedIds.clear();
+          });
+        }
+        _showMessage('${idsToUpload.length} archivo(s) subidos (simulación).');
       } else {
         final updated = await _orchestrator.processUploadQueue(
           evaluations: _evaluations,
+          selectedAssetIds: idsToUpload,
           onProgress: (p) {
             if (mounted) setState(() => _progress = p);
           },
         );
-        if (mounted) setState(() => _evaluations = updated);
-        _showMessage('${queue.length} archivo(s) subidos e indexados.');
+        if (mounted) {
+          setState(() {
+            _evaluations = updated;
+            _selectedIds.clear();
+          });
+        }
+        _showMessage('${idsToUpload.length} archivo(s) subidos e indexados.');
       }
     } catch (e) {
-      _showMessage('Error subiendo cola: $e');
+      _showMessage('Error subiendo seleccionados: $e');
     } finally {
       if (mounted) {
         setState(() {
@@ -238,16 +284,16 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
   }
 
   Future<void> _deleteSelected() async {
-    if (_selectedForDeletion.isEmpty || _isBusy) return;
-    final ids = _selectedForDeletion.toList();
+    if (_selectedIds.isEmpty || _isBusy) return;
+    final ids = _selectedIds.toList();
 
     try {
       if (!_hasCloudCredentials) {
         setState(() {
           _evaluations.removeWhere(
-            (e) => _selectedForDeletion.contains(e.localMedia.localAssetId),
+            (e) => _selectedIds.contains(e.localMedia.localAssetId),
           );
-          _selectedForDeletion.clear();
+          _selectedIds.clear();
         });
         _showMessage(
           '${ids.length} archivo(s) enviados a "Eliminados recientemente" (simulación).',
@@ -259,7 +305,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
           _evaluations.removeWhere(
             (e) => deleted.contains(e.localMedia.localAssetId),
           );
-          _selectedForDeletion.removeAll(deleted);
+          _selectedIds.removeAll(deleted);
         });
         _showMessage(
           '${deleted.length} archivo(s) movidos a "Eliminados recientemente".',
@@ -272,30 +318,30 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
 
   Future<void> _syncChanges() async {
     if (!_hasCloudCredentials) {
-      _showMessage('Sync Google Drive simulado: índice en nube al día (0 cambios).');
+      _showMessage('Sync Google Drive simulado: índice al día (0 cambios).');
       return;
     }
     try {
       final changes = await _orchestrator.syncGoogleDriveChanges();
-      _showMessage('Sync Google Drive completado: $changes cambio(s) procesados.');
+      _showMessage('Sync Google Drive completado: $changes cambio(s).');
+      if (_tabIndex == 1) await _loadDriveItems();
     } catch (e) {
       _showMessage('Error en sync /changes: $e');
     }
   }
 
-  void _selectAllSafe() {
-    setState(() {
-      for (final e in _evaluations) {
-        if (e.status == DedupStatus.backedUpSafeToDelete) {
-          _selectedForDeletion.add(e.localMedia.localAssetId);
-        }
-      }
-    });
+  void _openMediaPreview(DedupEvaluation eval) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _MediaPreviewPage(evaluation: eval),
+      ),
+    );
   }
 
   void _showDetailsSheet(DedupEvaluation eval) {
     final local = eval.localMedia;
     final cloud = eval.matchedCloudMedia;
+    final currentCat = _categoryOf(local);
 
     showModalBottomSheet<void>(
       context: context,
@@ -308,12 +354,39 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                local.fileName,
+                local.fileName.isEmpty ? 'Sin nombre' : local.fileName,
                 style: Theme.of(context).textTheme.titleMedium,
               ),
               const SizedBox(height: 6),
               Text(eval.reason),
-              const Divider(height: 24),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  const Text(
+                    'Categoría: ',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  DropdownButton<MediaCategory>(
+                    value: currentCat,
+                    items: MediaCategory.values
+                        .map(
+                          (c) => DropdownMenuItem(
+                            value: c,
+                            child: Text(c.label),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (next) {
+                      if (next == null) return;
+                      setState(() {
+                        _categoriesByAssetId[local.localAssetId] = next;
+                      });
+                      Navigator.pop(context);
+                    },
+                  ),
+                ],
+              ),
+              const Divider(height: 20),
               _DetailRow(
                 label: 'Archivo local',
                 value:
@@ -325,16 +398,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
                 _DetailRow(
                   label: 'En Google Drive',
                   value:
-                      '${cloud.fileName} (${cloud.width}×${cloud.height} · '
-                      '${_formatMb(cloud.sizeBytes)} · ${cloud.qualityScore} pts)',
-                ),
-              ],
-              if (eval.matchLayer != null) ...[
-                const SizedBox(height: 8),
-                _DetailRow(
-                  label: 'Capa de detección',
-                  value:
-                      '${eval.matchLayer} (Hamming: ${eval.hammingDistance ?? "-"})',
+                      '${cloud.cloudPath ?? cloud.fileName} (${cloud.qualityScore} pts)',
                 ),
               ],
             ],
@@ -349,7 +413,13 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  String _formatMb(int bytes) => '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  String _formatMb(int bytes) =>
+      '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+
+  String _yearMonthOf(DateTime? dt) {
+    if (dt == null) return 'Sin fecha';
+    return '${dt.year.toString().padLeft(4, '0')}/${dt.month.toString().padLeft(2, '0')}';
+  }
 
   List<DedupEvaluation> _buildSimulatedEvaluations() {
     final cloudIndex = [
@@ -363,40 +433,9 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         sha256: 'aaa111',
         phashPrimary: 0x0F0F0F0F0F0F0F0F,
         hasExif: true,
-        cameraModel: 'iPhone 15 Pro',
         capturedAt: DateTime(2025, 8, 10, 14, 30),
         cloudItemId: 'gd-001',
-        cloudPath: '/Nomoredupes/2025/08/IMG_2025_001.HEIC',
-      ),
-      MediaFingerprint(
-        localAssetId: 'cloud-2',
-        fileName: 'WA_2025_playa.jpg',
-        mediaType: MediaType.image,
-        sizeBytes: 240000,
-        width: 1280,
-        height: 960,
-        sha256: 'bbb222',
-        phashPrimary: 0x1111111111111111,
-        hasExif: false,
-        cloudItemId: 'gd-002',
-        cloudPath: '/Nomoredupes/2025/08/WA_2025_playa.jpg',
-      ),
-      MediaFingerprint(
-        localAssetId: 'cloud-3',
-        fileName: 'VID_2025_cumple.mov',
-        mediaType: MediaType.video,
-        sizeBytes: 85000000,
-        width: 3840,
-        height: 2160,
-        durationSec: 24.5,
-        sha256: 'ccc333',
-        phashFrame15: 0x2222222222222222,
-        phashPrimary: 0x3333333333333333,
-        phashFrame85: 0x4444444444444444,
-        hasExif: true,
-        capturedAt: DateTime(2025, 9, 2, 20, 15),
-        cloudItemId: 'gd-003',
-        cloudPath: '/Nomoredupes/2025/09/VID_2025_cumple.mov',
+        cloudPath: '/2025/08/20250810_143000.HEIC',
       ),
     ];
 
@@ -411,58 +450,19 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         sha256: 'aaa111',
         phashPrimary: 0x0F0F0F0F0F0F0F0F,
         hasExif: true,
-        cameraModel: 'iPhone 15 Pro',
         capturedAt: DateTime(2025, 8, 10, 14, 30),
       ),
       MediaFingerprint(
         localAssetId: 'ph-asset-2',
-        fileName: 'IMG_2025_playa_original.HEIC',
+        fileName: 'Screenshot_2025_factura.png',
         mediaType: MediaType.image,
-        sizeBytes: 5100000,
-        width: 4032,
-        height: 3024,
-        sha256: 'ddd444',
-        phashPrimary: 0x1111111111111113,
-        hasExif: true,
-        cameraModel: 'iPhone 15 Pro',
-        capturedAt: DateTime(2025, 8, 12, 17, 00),
-      ),
-      MediaFingerprint(
-        localAssetId: 'ph-asset-3',
-        fileName: 'IMG_2025_nueva.HEIC',
-        mediaType: MediaType.image,
-        sizeBytes: 3800000,
-        width: 4032,
-        height: 3024,
+        sizeBytes: 620000,
+        width: 1179,
+        height: 2556,
         sha256: 'eee555',
         phashPrimary: 0x7777777777777777,
-        hasExif: true,
+        hasExif: false,
         capturedAt: DateTime(2025, 10, 1, 11, 20),
-      ),
-      MediaFingerprint(
-        localAssetId: 'ph-asset-4',
-        fileName: 'IMG_2025_001_recorte.jpg',
-        mediaType: MediaType.image,
-        sizeBytes: 1200000,
-        width: 2400,
-        height: 1800,
-        sha256: 'fff666',
-        phashPrimary: 0x0F0F0F0F0F0F00F0,
-        hasExif: false,
-      ),
-      MediaFingerprint(
-        localAssetId: 'ph-asset-5',
-        fileName: 'VID_2025_cumple_WA.mp4',
-        mediaType: MediaType.video,
-        sizeBytes: 12000000,
-        width: 1280,
-        height: 720,
-        durationSec: 24.3,
-        sha256: 'ggg777',
-        phashFrame15: 0x2222222222222223,
-        phashPrimary: 0x3333333333333331,
-        phashFrame85: 0x4444444444444445,
-        hasExif: false,
       ),
     ];
 
@@ -471,24 +471,39 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         .toList();
   }
 
+  IconData _categoryIcon(MediaCategory c) {
+    switch (c) {
+      case MediaCategory.receipts:
+        return Icons.receipt_long_outlined;
+      case MediaCategory.merchandise:
+        return Icons.inventory_2_outlined;
+      case MediaCategory.screenshots:
+        return Icons.screenshot_outlined;
+      case MediaCategory.memes:
+        return Icons.emoji_emotions_outlined;
+      case MediaCategory.people:
+        return Icons.people_outline;
+      case MediaCategory.landscapes:
+        return Icons.landscape_outlined;
+      case MediaCategory.videos:
+        return Icons.videocam_outlined;
+      case MediaCategory.other:
+        return Icons.photo_library_outlined;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final safeItems = _evaluations
-        .where((e) => e.status == DedupStatus.backedUpSafeToDelete)
-        .toList();
-    final uploadQueue = SyncOrchestrator.selectUploadQueue(_evaluations);
-    final recoverableBytes = safeItems.fold<int>(
-      0,
-      (sum, e) => sum + e.localMedia.sizeBytes,
-    );
-
-    final visibleItems = _activeFilter == null
-        ? _evaluations
-        : _evaluations.where((e) => e.status == _activeFilter).toList();
-
     return Scaffold(
+      drawer: _buildSmartFilterDrawer(),
       appBar: AppBar(
-        title: const Text('UniAlbum'),
+        title: Text(
+          _tabIndex == 0
+              ? (_categoryFilter == null
+                  ? 'UniAlbum'
+                  : 'UniAlbum · ${_categoryFilter!.label}')
+              : 'En Google Drive',
+        ),
         actions: [
           IconButton(
             tooltip: 'Sincronizar cambios Google Drive',
@@ -496,212 +511,407 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
             icon: const Icon(Icons.cloud_sync_outlined),
           ),
           IconButton(
-            tooltip: 'Escanear fototeca',
-            onPressed: _isBusy ? null : _runScan,
+            tooltip: _tabIndex == 0 ? 'Escanear fototeca' : 'Actualizar Drive',
+            onPressed: _isBusy
+                ? null
+                : (_tabIndex == 0 ? _runScan : _loadDriveItems),
             icon: const Icon(Icons.refresh),
           ),
         ],
       ),
-      body: Column(
+      body: _tabIndex == 0 ? _buildDeviceTab() : _buildDriveTab(),
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: double.infinity,
-            color: _hasCloudCredentials
-                ? Colors.blue.shade50
-                : Colors.amber.shade100,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _hasCloudCredentials
-                        ? 'Google Drive · Espacio liberable: ${_formatMb(recoverableBytes)}'
-                        : 'Modo Simulación · Espacio liberable: ${_formatMb(recoverableBytes)}',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+          if (_tabIndex == 0 && _selectedIds.isNotEmpty)
+            Container(
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: _isBusy ? null : _uploadSelected,
+                      icon: const Icon(Icons.cloud_upload_outlined),
+                      label: Text('Subir (${_selectedIds.length})'),
                     ),
                   ),
-                ),
-                if (_hasCloudCredentials && !_googleDriveSignedIn)
-                  TextButton(
-                    onPressed: _signInGoogleDrive,
-                    child: const Text('Conectar Google Drive'),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      onPressed: _isBusy ? null : _deleteSelected,
+                      icon: const Icon(Icons.delete_outline),
+                      label: Text('Eliminar (${_selectedIds.length})'),
+                    ),
                   ),
-              ],
+                ],
+              ),
             ),
+          NavigationBar(
+            selectedIndex: _tabIndex,
+            onDestinationSelected: (idx) {
+              setState(() => _tabIndex = idx);
+              if (idx == 1) _loadDriveItems();
+            },
+            destinations: const [
+              NavigationDestination(
+                icon: Icon(Icons.phone_iphone_outlined),
+                selectedIcon: Icon(Icons.phone_iphone),
+                label: 'Dispositivo',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.cloud_outlined),
+                selectedIcon: Icon(Icons.cloud),
+                label: 'En Drive',
+              ),
+            ],
           ),
-          if (_progress != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSmartFilterDrawer() {
+    final sourceItems = _tabIndex == 0
+        ? _evaluations.map((e) => e.localMedia).toList()
+        : _driveItems;
+
+    int countFor(MediaCategory cat) =>
+        sourceItems.where((m) => _categoryOf(m) == cat).length;
+
+    return Drawer(
+      child: SafeArea(
+        child: ListView(
+          padding: EdgeInsets.zero,
+          children: [
+            DrawerHeader(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.primaryContainer,
+              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.end,
                 children: [
-                  LinearProgressIndicator(value: _progress!.fraction),
+                  Text(
+                    'Filtros Inteligentes',
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
                   const SizedBox(height: 4),
                   Text(
-                    '${_progress!.stage}: ${_progress!.currentFileName} (${_progress!.processed}/${_progress!.total})',
+                    _classifier.hasVisionAi
+                        ? 'IA Visual (Gemini) activa'
+                        : 'Clasificación local activa',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ],
               ),
             ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Row(
+            ListTile(
+              leading: const Icon(Icons.apps),
+              title: const Text('Todas las categorías'),
+              trailing: Text('${sourceItems.length}'),
+              selected: _categoryFilter == null,
+              onTap: () {
+                setState(() => _categoryFilter = null);
+                Navigator.pop(context);
+              },
+            ),
+            const Divider(),
+            for (final cat in MediaCategory.values)
+              ListTile(
+                leading: Icon(_categoryIcon(cat)),
+                title: Text(cat.label),
+                trailing: Text('${countFor(cat)}'),
+                selected: _categoryFilter == cat,
+                onTap: () {
+                  setState(() => _categoryFilter = cat);
+                  Navigator.pop(context);
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDeviceTab() {
+    final visibleItems = _evaluations.where((e) {
+      if (_statusFilter != null && e.status != _statusFilter) return false;
+      if (_categoryFilter != null &&
+          _categoryOf(e.localMedia) != _categoryFilter) {
+        return false;
+      }
+      return true;
+    }).toList();
+
+    final safeCount = _evaluations
+        .where((e) => e.status == DedupStatus.backedUpSafeToDelete)
+        .length;
+    final recoverableBytes = _evaluations
+        .where((e) => e.status == DedupStatus.backedUpSafeToDelete)
+        .fold<int>(0, (sum, e) => sum + e.localMedia.sizeBytes);
+
+    return Column(
+      children: [
+        Container(
+          width: double.infinity,
+          color: _hasCloudCredentials
+              ? Colors.green.shade50
+              : Colors.amber.shade100,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _hasCloudCredentials
+                      ? 'Google Drive · Liberable: ${_formatMb(recoverableBytes)}'
+                      : 'Modo Simulación · Liberable: ${_formatMb(recoverableBytes)}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (_hasCloudCredentials && !_googleDriveSignedIn)
+                TextButton(
+                  onPressed: _signInGoogleDrive,
+                  child: const Text('Conectar Drive'),
+                ),
+            ],
+          ),
+        ),
+        if (_progress != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                FilterChip(
-                  label: Text('Todos (${_evaluations.length})'),
-                  selected: _activeFilter == null,
-                  onSelected: (_) => setState(() => _activeFilter = null),
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: Text('🟢 Seguros (${safeItems.length})'),
-                  selected: _activeFilter == DedupStatus.backedUpSafeToDelete,
-                  onSelected: (_) => setState(
-                    () => _activeFilter = DedupStatus.backedUpSafeToDelete,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: Text(
-                    '🟡 Mejor (${_evaluations.where((e) => e.status == DedupStatus.superiorReplacementAvailable).length})',
-                  ),
-                  selected:
-                      _activeFilter == DedupStatus.superiorReplacementAvailable,
-                  onSelected: (_) => setState(
-                    () => _activeFilter =
-                        DedupStatus.superiorReplacementAvailable,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: Text(
-                    '🔵 Nuevos (${_evaluations.where((e) => e.status == DedupStatus.newUnique).length})',
-                  ),
-                  selected: _activeFilter == DedupStatus.newUnique,
-                  onSelected: (_) =>
-                      setState(() => _activeFilter = DedupStatus.newUnique),
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: Text(
-                    '🟠 Revisar (${_evaluations.where((e) => e.status == DedupStatus.reviewRequired).length})',
-                  ),
-                  selected: _activeFilter == DedupStatus.reviewRequired,
-                  onSelected: (_) => setState(
-                    () => _activeFilter = DedupStatus.reviewRequired,
-                  ),
+                LinearProgressIndicator(value: _progress!.fraction),
+                const SizedBox(height: 4),
+                Text(
+                  '${_progress!.stage}: ${_progress!.currentFileName} (${_progress!.processed}/${_progress!.total})',
+                  style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
             ),
           ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            children: [
+              FilterChip(
+                label: Text('Todos (${_evaluations.length})'),
+                selected: _statusFilter == null,
+                onSelected: (_) => setState(() => _statusFilter = null),
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text('🟢 Seguros ($safeCount)'),
+                selected: _statusFilter == DedupStatus.backedUpSafeToDelete,
+                onSelected: (_) => setState(
+                  () => _statusFilter = DedupStatus.backedUpSafeToDelete,
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text(
+                  '🔵 Nuevos (${_evaluations.where((e) => e.status == DedupStatus.newUnique).length})',
+                ),
+                selected: _statusFilter == DedupStatus.newUnique,
+                onSelected: (_) =>
+                    setState(() => _statusFilter = DedupStatus.newUnique),
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text(
+                  '🟡 Mejor (${_evaluations.where((e) => e.status == DedupStatus.superiorReplacementAvailable).length})',
+                ),
+                selected:
+                    _statusFilter == DedupStatus.superiorReplacementAvailable,
+                onSelected: (_) => setState(
+                  () =>
+                      _statusFilter = DedupStatus.superiorReplacementAvailable,
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilterChip(
+                label: Text(
+                  '🟠 Revisar (${_evaluations.where((e) => e.status == DedupStatus.reviewRequired).length})',
+                ),
+                selected: _statusFilter == DedupStatus.reviewRequired,
+                onSelected: (_) =>
+                    setState(() => _statusFilter = DedupStatus.reviewRequired),
+              ),
+            ],
+          ),
+        ),
+        if (visibleItems.isNotEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Row(
               children: [
-                if (uploadQueue.isNotEmpty)
-                  Expanded(
-                    child: FilledButton.tonalIcon(
-                      onPressed: _isBusy ? null : _runUploadQueue,
-                      icon: const Icon(Icons.cloud_upload_outlined),
-                      label: Text('Subir cola (${uploadQueue.length})'),
-                    ),
-                  ),
-                if (uploadQueue.isNotEmpty && safeItems.isNotEmpty)
-                  const SizedBox(width: 8),
-                if (safeItems.isNotEmpty)
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _isBusy ? null : _selectAllSafe,
-                      icon: const Icon(Icons.done_all),
-                      label: const Text('Sel. seguros'),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 6),
-          Expanded(
-            child: ListView.separated(
-              itemCount: visibleItems.length,
-              separatorBuilder: (_, __) => const Divider(height: 1),
-              itemBuilder: (context, index) {
-                final eval = visibleItems[index];
-                final canDelete =
-                    eval.status == DedupStatus.backedUpSafeToDelete;
-                final isSelected = _selectedForDeletion
-                    .contains(eval.localMedia.localAssetId);
-
-                return ListTile(
-                  titleAlignment: ListTileTitleAlignment.center,
-                  onTap: () => _showDetailsSheet(eval),
-                  leading: GestureDetector(
-                    onTap: () => _openMediaPreview(eval),
-                    child: _MediaThumbnail(
-                      assetId: eval.localMedia.localAssetId,
-                      isVideo: eval.localMedia.mediaType == MediaType.video,
-                      statusColor: _statusColor(eval.status),
-                    ),
-                  ),
-                  title: Text(
-                    eval.localMedia.fileName.isEmpty
-                        ? 'Sin nombre'
-                        : eval.localMedia.fileName,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: Text(
-                    '${eval.reason}\n${_formatMb(eval.localMedia.sizeBytes)} · Calidad: ${eval.localMedia.qualityScore} pts',
-                  ),
-                  isThreeLine: true,
-                  trailing: canDelete
-                      ? Checkbox(
-                          value: isSelected,
-                          onChanged: (checked) {
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _isBusy
+                        ? null
+                        : () {
                             setState(() {
-                              if (checked == true) {
-                                _selectedForDeletion
-                                    .add(eval.localMedia.localAssetId);
-                              } else {
-                                _selectedForDeletion
-                                    .remove(eval.localMedia.localAssetId);
+                              for (final e in visibleItems) {
+                                _selectedIds.add(e.localMedia.localAssetId);
                               }
                             });
                           },
-                        )
-                      : const Icon(Icons.chevron_right),
-                );
-              },
-            ),
-          ),
-        ],
-      ),
-      bottomNavigationBar: _selectedForDeletion.isEmpty
-          ? null
-          : SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: FilledButton.icon(
-                  onPressed: _isBusy ? null : _deleteSelected,
-                  icon: const Icon(Icons.delete_outline),
-                  label: Text(
-                    'Liberar ${_selectedForDeletion.length} archivo(s) respaldados',
+                    icon: const Icon(Icons.select_all),
+                    label: Text('Sel. visibles (${visibleItems.length})'),
                   ),
                 ),
-              ),
+                if (_selectedIds.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: _isBusy
+                        ? null
+                        : () => setState(() => _selectedIds.clear()),
+                    icon: const Icon(Icons.clear),
+                    label: const Text('Limpiar'),
+                  ),
+                ],
+              ],
             ),
+          ),
+        const SizedBox(height: 4),
+        Expanded(
+          child: visibleItems.isEmpty
+              ? const Center(
+                  child: Text('Toca ↻ arriba a la derecha para escanear.'),
+                )
+              : ListView.separated(
+                  itemCount: visibleItems.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (context, index) {
+                    final eval = visibleItems[index];
+                    final isSelected =
+                        _selectedIds.contains(eval.localMedia.localAssetId);
+                    final cat = _categoryOf(eval.localMedia);
+
+                    return ListTile(
+                      titleAlignment: ListTileTitleAlignment.center,
+                      onTap: () => _showDetailsSheet(eval),
+                      leading: GestureDetector(
+                        onTap: () => _openMediaPreview(eval),
+                        child: _MediaThumbnail(
+                          assetId: eval.localMedia.localAssetId,
+                          isVideo: eval.localMedia.mediaType == MediaType.video,
+                          statusColor: _statusColor(eval.status),
+                        ),
+                      ),
+                      title: Text(
+                        eval.localMedia.fileName.isEmpty
+                            ? 'Sin nombre'
+                            : eval.localMedia.fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: Text(
+                        '${cat.label} · ${_formatMb(eval.localMedia.sizeBytes)} · ${eval.localMedia.qualityScore} pts\n${eval.reason}',
+                      ),
+                      isThreeLine: true,
+                      trailing: Checkbox(
+                        value: isSelected,
+                        onChanged: (checked) {
+                          setState(() {
+                            if (checked == true) {
+                              _selectedIds.add(eval.localMedia.localAssetId);
+                            } else {
+                              _selectedIds.remove(eval.localMedia.localAssetId);
+                            }
+                          });
+                        },
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 
-  void _openMediaPreview(DedupEvaluation eval) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => _MediaPreviewPage(evaluation: eval),
-      ),
+  Widget _buildDriveTab() {
+    final dateBuckets = _driveItems
+        .map((m) => _yearMonthOf(m.capturedAt))
+        .toSet()
+        .toList()
+      ..sort((a, b) => b.compareTo(a));
+
+    final visibleDrive = _driveItems.where((m) {
+      if (_driveDateFilter != null &&
+          _yearMonthOf(m.capturedAt) != _driveDateFilter) {
+        return false;
+      }
+      if (_categoryFilter != null && _categoryOf(m) != _categoryFilter) {
+        return false;
+      }
+      return true;
+    }).toList();
+
+    return Column(
+      children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              FilterChip(
+                label: Text('Todas las fechas (${_driveItems.length})'),
+                selected: _driveDateFilter == null,
+                onSelected: (_) => setState(() => _driveDateFilter = null),
+              ),
+              for (final ym in dateBuckets) ...[
+                const SizedBox(width: 8),
+                FilterChip(
+                  label: Text(ym),
+                  selected: _driveDateFilter == ym,
+                  onSelected: (_) => setState(() => _driveDateFilter = ym),
+                ),
+              ],
+            ],
+          ),
+        ),
+        Expanded(
+          child: visibleDrive.isEmpty
+              ? const Center(
+                  child: Text('No hay archivos en Google Drive con este filtro.'),
+                )
+              : ListView.separated(
+                  itemCount: visibleDrive.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (context, index) {
+                    final item = visibleDrive[index];
+                    final cat = _categoryOf(item);
+                    return ListTile(
+                      leading: CircleAvatar(
+                        backgroundColor: Colors.green.withValues(alpha: 0.15),
+                        child: Icon(
+                          item.mediaType == MediaType.video
+                              ? Icons.videocam
+                              : Icons.cloud_done,
+                          color: Colors.green.shade700,
+                        ),
+                      ),
+                      title: Text(
+                        item.cloudPath ?? item.fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        '${cat.label} · ${_yearMonthOf(item.capturedAt)} · ${_formatMb(item.sizeBytes)} · ${item.qualityScore} pts',
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 

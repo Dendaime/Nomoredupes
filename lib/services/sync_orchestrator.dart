@@ -127,10 +127,11 @@ class SyncOrchestrator {
     return results;
   }
 
-  /// Sube a Google Drive la cola de archivos nuevos o reemplazos superiores y
-  /// registra sus huellas en Supabase.
+  /// Sube a Google Drive los archivos seleccionados (o toda la cola si no se
+  /// especifica `selectedAssetIds`) y registra sus huellas en Supabase.
   Future<List<DedupEvaluation>> processUploadQueue({
     required List<DedupEvaluation> evaluations,
+    Set<String>? selectedAssetIds,
     String deviceLabel = 'iPhone',
     void Function(SyncProgress progress)? onProgress,
   }) async {
@@ -138,7 +139,11 @@ class SyncOrchestrator {
       throw StateError('Google Drive y Supabase deben estar configurados.');
     }
 
-    final queue = selectUploadQueue(evaluations);
+    final queue = selectedAssetIds != null && selectedAssetIds.isNotEmpty
+        ? evaluations
+            .where((e) => selectedAssetIds.contains(e.localMedia.localAssetId))
+            .toList()
+        : selectUploadQueue(evaluations);
     final updated = List<DedupEvaluation>.from(evaluations);
 
     for (var i = 0; i < queue.length; i++) {

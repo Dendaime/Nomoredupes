@@ -36,6 +36,7 @@ class MediaFingerprint {
     this.cloudItemId,
     this.cloudPath,
     this.qualityScore = 0,
+    this.category = 'other',
   });
 
   final String localAssetId;
@@ -55,6 +56,7 @@ class MediaFingerprint {
   final String? cloudItemId;
   final String? cloudPath;
   final int qualityScore;
+  final String category;
 
   int get megapixelsRaw => width * height;
 
@@ -62,6 +64,7 @@ class MediaFingerprint {
     int? qualityScore,
     String? cloudItemId,
     String? cloudPath,
+    String? category,
   }) {
     return MediaFingerprint(
       localAssetId: localAssetId,
@@ -81,6 +84,7 @@ class MediaFingerprint {
       cloudItemId: cloudItemId ?? this.cloudItemId,
       cloudPath: cloudPath ?? this.cloudPath,
       qualityScore: qualityScore ?? this.qualityScore,
+      category: category ?? this.category,
     );
   }
 

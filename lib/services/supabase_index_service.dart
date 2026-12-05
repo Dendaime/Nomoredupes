@@ -29,6 +29,18 @@ class SupabaseIndexService {
     return rows.map(MediaFingerprint.fromSupabaseRow).toList();
   }
 
+  Future<List<MediaFingerprint>> fetchAllCloudMedia({int limit = 200}) async {
+    final rows = await _client
+        .from('cloud_media_index')
+        .select()
+        .order('captured_at', ascending: false)
+        .limit(limit);
+    return (rows as List<dynamic>)
+        .cast<Map<String, dynamic>>()
+        .map(MediaFingerprint.fromSupabaseRow)
+        .toList();
+  }
+
   Future<void> upsertCloudMedia(
     MediaFingerprint media, {
     String? uploadedFromDevice,
