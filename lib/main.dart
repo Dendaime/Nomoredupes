@@ -71,11 +71,12 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
 
   List<DedupEvaluation> _evaluations = [];
   List<MediaFingerprint> _driveItems = [];
-  final Map<String, MediaCategory> _categoriesByAssetId = {};
+  final Map<String, String> _tagsByAssetId = {};
+  final Set<String> _aiClassifiedIds = {};
   final Set<String> _selectedIds = {};
 
   DedupStatus? _statusFilter;
-  MediaCategory? _categoryFilter;
+  String? _tagFilter;
   String? _driveDateFilter; // formato 'YYYY/MM'
 
   bool _isBusy = false;
@@ -116,16 +117,83 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
 
   void _classifyAllLocal(List<DedupEvaluation> evals) {
     for (final e in evals) {
-      _categoriesByAssetId.putIfAbsent(
+      _tagsByAssetId.putIfAbsent(
         e.localMedia.localAssetId,
         () => _classifier.classifyHeuristic(e.localMedia),
       );
     }
   }
 
-  MediaCategory _categoryOf(MediaFingerprint media) {
-    return _categoriesByAssetId[media.localAssetId] ??
+  String _tagOf(MediaFingerprint media) {
+    return _tagsByAssetId[media.localAssetId] ??
         _classifier.classifyHeuristic(media);
+  }
+
+  Future<void> _classifyWithGeminiAi() async {
+    if (_isBusy || !_classifier.hasVisionAi) return;
+    final pending = _evaluations
+        .where(
+          (e) =>
+              e.localMedia.mediaType == MediaType.image &&
+              !_aiClassifiedIds.contains(e.localMedia.localAssetId),
+        )
+        .toList();
+
+    if (pending.isEmpty) {
+      _showMessage('Todas las fotos visibles ya fueron clasificadas con IA.');
+      return;
+    }
+
+    setState(() {
+      _isBusy = true;
+      _progress = SyncProgress(
+        processed: 0,
+        total: pending.length,
+        currentFileName: 'Iniciando Gemini Vision...',
+        stage: 'Clasificando con IA',
+      );
+    });
+
+    try {
+      for (var i = 0; i < pending.length; i++) {
+        final media = pending[i].localMedia;
+        if (mounted) {
+          setState(() {
+            _progress = SyncProgress(
+              processed: i + 1,
+              total: pending.length,
+              currentFileName: media.fileName,
+              stage: 'Clasificando con IA',
+            );
+          });
+        }
+
+        final asset = await AssetEntity.fromId(media.localAssetId);
+        final thumb = await asset?.thumbnailDataWithSize(
+          const ThumbnailSize(256, 256),
+          format: ThumbnailFormat.jpeg,
+          quality: 75,
+        );
+        if (thumb == null) continue;
+
+        final tag = await _classifier.classifyWithVision(
+          media: media,
+          thumbnailBytes: thumb,
+        );
+        _tagsByAssetId[media.localAssetId] = tag;
+        _aiClassifiedIds.add(media.localAssetId);
+      }
+      _showMessage('IA clasificó ${pending.length} foto(s) dinámicamente.');
+    } catch (e) {
+      _showMessage('Error clasificando con IA: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isBusy = false;
+          _progress = null;
+        });
+      }
+    }
   }
 
   Future<void> _checkGoogleDriveSession() async {
@@ -341,7 +409,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
   void _showDetailsSheet(DedupEvaluation eval) {
     final local = eval.localMedia;
     final cloud = eval.matchedCloudMedia;
-    final currentCat = _categoryOf(local);
+    final currentTag = _tagOf(local);
 
     showModalBottomSheet<void>(
       context: context,
@@ -363,26 +431,12 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
               Row(
                 children: [
                   const Text(
-                    'Categoría: ',
+                    'Categoría IA: ',
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                  DropdownButton<MediaCategory>(
-                    value: currentCat,
-                    items: MediaCategory.values
-                        .map(
-                          (c) => DropdownMenuItem(
-                            value: c,
-                            child: Text(c.label),
-                          ),
-                        )
-                        .toList(),
-                    onChanged: (next) {
-                      if (next == null) return;
-                      setState(() {
-                        _categoriesByAssetId[local.localAssetId] = next;
-                      });
-                      Navigator.pop(context);
-                    },
+                  Chip(
+                    avatar: Icon(SmartClassifier.iconForTag(currentTag), size: 18),
+                    label: Text(currentTag),
                   ),
                 ],
               ),
@@ -471,27 +525,6 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         .toList();
   }
 
-  IconData _categoryIcon(MediaCategory c) {
-    switch (c) {
-      case MediaCategory.receipts:
-        return Icons.receipt_long_outlined;
-      case MediaCategory.merchandise:
-        return Icons.inventory_2_outlined;
-      case MediaCategory.screenshots:
-        return Icons.screenshot_outlined;
-      case MediaCategory.memes:
-        return Icons.emoji_emotions_outlined;
-      case MediaCategory.people:
-        return Icons.people_outline;
-      case MediaCategory.landscapes:
-        return Icons.landscape_outlined;
-      case MediaCategory.videos:
-        return Icons.videocam_outlined;
-      case MediaCategory.other:
-        return Icons.photo_library_outlined;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -499,9 +532,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
       appBar: AppBar(
         title: Text(
           _tabIndex == 0
-              ? (_categoryFilter == null
-                  ? 'UniAlbum'
-                  : 'UniAlbum · ${_categoryFilter!.label}')
+              ? (_tagFilter == null ? 'UniAlbum' : 'UniAlbum · $_tagFilter')
               : 'En Google Drive',
         ),
         actions: [
@@ -576,8 +607,13 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         ? _evaluations.map((e) => e.localMedia).toList()
         : _driveItems;
 
-    int countFor(MediaCategory cat) =>
-        sourceItems.where((m) => _categoryOf(m) == cat).length;
+    final tagCounts = <String, int>{};
+    for (final m in sourceItems) {
+      final tag = _tagOf(m);
+      tagCounts[tag] = (tagCounts[tag] ?? 0) + 1;
+    }
+    final sortedTags = tagCounts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
 
     return Drawer(
       child: SafeArea(
@@ -615,7 +651,9 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                                 ?.copyWith(fontWeight: FontWeight.bold),
                           ),
                           Text(
-                            'Filtros inteligentes',
+                            _classifier.hasVisionAi
+                                ? 'Filtros IA dinámicos'
+                                : 'Filtros inteligentes',
                             style: Theme.of(context).textTheme.bodySmall,
                           ),
                         ],
@@ -625,25 +663,39 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                 ],
               ),
             ),
+            if (_classifier.hasVisionAi && _tabIndex == 0)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: FilledButton.tonalIcon(
+                  onPressed: _isBusy
+                      ? null
+                      : () {
+                          Navigator.pop(context);
+                          _classifyWithGeminiAi();
+                        },
+                  icon: const Icon(Icons.auto_awesome),
+                  label: const Text('Clasificar fotos con IA'),
+                ),
+              ),
             ListTile(
               leading: const Icon(Icons.apps),
               title: const Text('Todas las categorías'),
               trailing: Text('${sourceItems.length}'),
-              selected: _categoryFilter == null,
+              selected: _tagFilter == null,
               onTap: () {
-                setState(() => _categoryFilter = null);
+                setState(() => _tagFilter = null);
                 Navigator.pop(context);
               },
             ),
             const Divider(),
-            for (final cat in MediaCategory.values)
+            for (final entry in sortedTags)
               ListTile(
-                leading: Icon(_categoryIcon(cat)),
-                title: Text(cat.label),
-                trailing: Text('${countFor(cat)}'),
-                selected: _categoryFilter == cat,
+                leading: Icon(SmartClassifier.iconForTag(entry.key)),
+                title: Text(entry.key),
+                trailing: Text('${entry.value}'),
+                selected: _tagFilter == entry.key,
                 onTap: () {
-                  setState(() => _categoryFilter = cat);
+                  setState(() => _tagFilter = entry.key);
                   Navigator.pop(context);
                 },
               ),
@@ -656,8 +708,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
   Widget _buildDeviceTab() {
     final visibleItems = _evaluations.where((e) {
       if (_statusFilter != null && e.status != _statusFilter) return false;
-      if (_categoryFilter != null &&
-          _categoryOf(e.localMedia) != _categoryFilter) {
+      if (_tagFilter != null && _tagOf(e.localMedia) != _tagFilter) {
         return false;
       }
       return true;
@@ -811,7 +862,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                     final eval = visibleItems[index];
                     final isSelected =
                         _selectedIds.contains(eval.localMedia.localAssetId);
-                    final cat = _categoryOf(eval.localMedia);
+                    final tag = _tagOf(eval.localMedia);
 
                     return ListTile(
                       titleAlignment: ListTileTitleAlignment.center,
@@ -833,7 +884,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                         style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
                       subtitle: Text(
-                        '${cat.label} · ${_formatMb(eval.localMedia.sizeBytes)} · ${eval.localMedia.qualityScore} pts\n${eval.reason}',
+                        '$tag · ${_formatMb(eval.localMedia.sizeBytes)} · ${eval.localMedia.qualityScore} pts\n${eval.reason}',
                       ),
                       isThreeLine: true,
                       trailing: Checkbox(
@@ -868,7 +919,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
           _yearMonthOf(m.capturedAt) != _driveDateFilter) {
         return false;
       }
-      if (_categoryFilter != null && _categoryOf(m) != _categoryFilter) {
+      if (_tagFilter != null && _tagOf(m) != _tagFilter) {
         return false;
       }
       return true;
@@ -907,7 +958,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                   separatorBuilder: (_, __) => const Divider(height: 1),
                   itemBuilder: (context, index) {
                     final item = visibleDrive[index];
-                    final cat = _categoryOf(item);
+                    final tag = _tagOf(item);
                     return ListTile(
                       leading: CircleAvatar(
                         backgroundColor: Colors.green.withValues(alpha: 0.15),
@@ -924,7 +975,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                         overflow: TextOverflow.ellipsis,
                       ),
                       subtitle: Text(
-                        '${cat.label} · ${_yearMonthOf(item.capturedAt)} · ${_formatMb(item.sizeBytes)} · ${item.qualityScore} pts',
+                        '$tag · ${_yearMonthOf(item.capturedAt)} · ${_formatMb(item.sizeBytes)} · ${item.qualityScore} pts',
                       ),
                     );
                   },
