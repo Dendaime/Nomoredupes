@@ -81,9 +81,8 @@ class SyncOrchestrator {
         .toList();
   }
 
-  /// Escanea la fototeca local y compara cada archivo contra el índice en Supabase.
+  /// Escanea la totalidad de la fototeca local y compara cada archivo contra Supabase.
   Future<List<DedupEvaluation>> scanLibrary({
-    int pageSize = 100,
     void Function(SyncProgress progress)? onProgress,
   }) async {
     final granted = await photoLibrary.requestPermission();
@@ -91,7 +90,7 @@ class SyncOrchestrator {
       throw StateError('Permiso de fototeca denegado en iOS.');
     }
 
-    final assets = await photoLibrary.fetchRecentAssets(pageSize: pageSize);
+    final assets = await photoLibrary.fetchAllAssets();
     final results = <DedupEvaluation>[];
 
     for (var i = 0; i < assets.length; i++) {
