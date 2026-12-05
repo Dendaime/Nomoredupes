@@ -131,48 +131,6 @@ class SmartClassifier {
     });
   }
 
-  /// Devuelve un ícono acorde a la etiqueta dinámica.
-  static IconData iconForTag(String tag) {
-    final lower = tag.toLowerCase();
-    if (lower.contains('comprobante') ||
-        lower.contains('factura') ||
-        lower.contains('documento') ||
-        lower.contains('ticket')) {
-      return Icons.receipt_long_outlined;
-    }
-    if (lower.contains('mercader') ||
-        lower.contains('bebida') ||
-        lower.contains('depósito') ||
-        lower.contains('deposito') ||
-        lower.contains('stock')) {
-      return Icons.inventory_2_outlined;
-    }
-    if (lower.contains('captura') || lower.contains('screenshot')) {
-      return Icons.screenshot_outlined;
-    }
-    if (lower.contains('meme') || lower.contains('dibujo')) {
-      return Icons.emoji_emotions_outlined;
-    }
-    if (lower.contains('persona') || lower.contains('selfie')) {
-      return Icons.people_outline;
-    }
-    if (lower.contains('paisaje') || lower.contains('viaje')) {
-      return Icons.landscape_outlined;
-    }
-    if (lower.contains('video')) {
-      return Icons.videocam_outlined;
-    }
-    if (lower.contains('comida')) {
-      return Icons.restaurant_outlined;
-    }
-    if (lower.contains('mascota')) {
-      return Icons.pets_outlined;
-    }
-    if (lower.contains('vehículo') ||
-        lower.contains('vehiculo') ||
-        lower.contains('auto')) {
-      return Icons.directions_car_outlined;
-    }
-    return Icons.label_outline;
-  }
+  /// Ícono uniforme de marcador para todos los filtros inteligentes dinámicos.
+  static IconData iconForTag(String tag) => Icons.label_outline;
 }

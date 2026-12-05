@@ -154,7 +154,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
       );
     });
 
-    const batchSize = 10;
+    const batchSize = 15;
     var classifiedCount = 0;
 
     try {
@@ -168,9 +168,9 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         for (final eval in chunk) {
           final asset = await AssetEntity.fromId(eval.localMedia.localAssetId);
           final thumb = await asset?.thumbnailDataWithSize(
-            const ThumbnailSize(256, 256),
+            const ThumbnailSize(192, 192),
             format: ThumbnailFormat.jpeg,
-            quality: 70,
+            quality: 65,
           );
           if (thumb != null) {
             batchIds.add(eval.localMedia.localAssetId);
@@ -179,11 +179,36 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         }
 
         if (batchThumbs.isNotEmpty) {
-          final tags = await _classifier.classifyBatchWithVision(batchThumbs);
-          for (var i = 0; i < batchIds.length; i++) {
-            _tagsByAssetId[batchIds[i]] = tags[i];
-            _aiClassifiedIds.add(batchIds[i]);
-            classifiedCount++;
+          List<String>? tags;
+          for (var attempt = 0; attempt < 3; attempt++) {
+            try {
+              tags = await _classifier.classifyBatchWithVision(batchThumbs);
+              break;
+            } catch (err) {
+              if (err.toString().contains('(429)') && attempt < 2) {
+                if (mounted) {
+                  setState(() {
+                    _progress = SyncProgress(
+                      processed: start,
+                      total: pending.length,
+                      currentFileName: 'Límite de cuota, reintentando en 6s...',
+                      stage: 'Clasificando con IA',
+                    );
+                  });
+                }
+                await Future<void>.delayed(const Duration(seconds: 6));
+              } else {
+                rethrow;
+              }
+            }
+          }
+
+          if (tags != null) {
+            for (var i = 0; i < batchIds.length; i++) {
+              _tagsByAssetId[batchIds[i]] = tags[i];
+              _aiClassifiedIds.add(batchIds[i]);
+              classifiedCount++;
+            }
           }
         }
 
@@ -197,10 +222,17 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
             );
           });
         }
+
+        // Pausa breve para respetar el límite de peticiones por minuto de Gemini
+        if (end < pending.length) {
+          await Future<void>.delayed(const Duration(milliseconds: 1500));
+        }
       }
       _showMessage('IA clasificó $classifiedCount foto(s) dinámicamente.');
     } catch (e) {
-      _showMessage('Error IA: $e');
+      _showMessage(
+        'Clasificadas $classifiedCount fotos. Pausado por: $e',
+      );
     } finally {
       if (mounted) {
         setState(() {
