@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UniAlbum Web · Sincronizador PC + Google Drive + Supabase</title>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <style>
+    :root {
+      --primary: #1e8e3e;
+      --primary-dark: #137333;
+      --primary-soft: #e6f4ea;
+      --bg: #f6f8f7;
+      --card: #ffffff;
+      --text: #1f2933;
+      --muted: #616e7c;
+      --border: #dfe5e1;
+      --blue: #1a73e8;
+      --orange: #e37400;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: var(--bg); color: var(--text); min-height: 100vh; }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-icon {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: linear-gradient(135deg, #0d652d, #34a853);
+      color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 18px;
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; }
+    .brand small { color: var(--muted); font-size: 12px; display: block; }
+    .tabs { display: flex; gap: 8px; }
+    .tab-btn {
+      border: 1px solid var(--border); background: #fff; color: var(--text);
+      padding: 8px 16px; border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 13px;
+    }
+    .tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+    main { max-width: 1080px; margin: 24px auto; padding: 0 20px 60px; }
+    .config-bar {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px 18px; margin-bottom: 18px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    }
+    .config-bar input {
+      flex: 1; min-width: 240px; padding: 8px 12px; border: 1px solid var(--border);
+      border-radius: 8px; font-size: 13px;
+    }
+    .btn {
+      border: none; border-radius: 8px; padding: 9px 16px; font-weight: 600;
+      font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-dark); }
+    .btn-outline { background: #fff; color: var(--text); border: 1px solid var(--border); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .dropzone {
+      background: var(--card); border: 2px dashed #9ecbb0; border-radius: 16px;
+      padding: 36px 20px; text-align: center; transition: 0.15s; margin-bottom: 18px;
+    }
+    .dropzone.dragover { background: var(--primary-soft); border-color: var(--primary); }
+    .dropzone h2 { font-size: 17px; margin-bottom: 6px; }
+    .dropzone p { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+    .toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 14px;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: #fff; border: 1px solid var(--border); cursor: pointer;
+    }
+    .chip.active { background: var(--primary-soft); border-color: var(--primary); color: var(--primary-dark); }
+    .list { background: var(--card); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+    .row {
+      display: grid; grid-template-columns: 36px 56px 1fr auto;
+      align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border);
+    }
+    .row:last-child { border-bottom: none; }
+    .thumb {
+      width: 52px; height: 52px; border-radius: 8px; object-fit: cover;
+      background: #edf2ef; display: grid; place-items: center; font-size: 20px;
+    }
+    .meta h3 { font-size: 14px; margin-bottom: 3px; word-break: break-all; }
+    .meta p { font-size: 12px; color: var(--muted); }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap;
+    }
+    .badge-safe { background: #e6f4ea; color: #137333; }
+    .badge-new { background: #e8f0fe; color: #1967d2; }
+    .status-line {
+      margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
+      background: var(--primary-soft); color: var(--primary-dark); font-size: 13px; font-weight: 600;
+      display: none;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-icon">U</div>
+      <div>
+        <h1>UniAlbum Web</h1>
+        <small>Sincronizador PC · Google Drive + Supabase</small>
+      </div>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" id="tabPcBtn">Sincronizar PC</button>
+      <button class="tab-btn" id="tabDriveBtn">En Google Drive</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="config-bar">
+      <input id="googleWebClientId" type="text" placeholder="Google Web OAuth Client ID (...apps.googleusercontent.com)" />
+      <button class="btn btn-primary" id="connectDriveBtn">Conectar Google Drive</button>
+      <span id="driveAuthBadge" style="font-size:12px;color:var(--muted);">No conectado</span>
+    </div>
+
+    <div id="statusLine" class="status-line"></div>
+
+    <!-- TAB 1: PC SYNC -->
+    <section id="pcSection">
+      <div class="dropzone" id="dropzone">
+        <h2>Arrastra fotos o videos desde tu PC aquí</h2>
+        <p>Calcula SHA-256 en tu navegador y compara contra tu índice de Supabase sin subir duplicados.</p>
+        <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+          <button class="btn btn-primary" id="pickFilesBtn">Seleccionar archivos</button>
+          <button class="btn btn-outline" id="pickFolderBtn">Seleccionar carpeta</button>
+        </div>
+        <input id="fileInput" type="file" multiple accept="image/*,video/*" class="hidden" />
+        <input id="folderInput" type="file" webkitdirectory directory multiple class="hidden" />
+      </div>
+
+      <div class="toolbar">
+        <div class="chips" id="pcFilterChips"></div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-outline" id="selectNewBtn" disabled>Sel. nuevos</button>
+          <button class="btn btn-primary" id="uploadSelectedBtn" disabled>Subir seleccionados (0)</button>
+        </div>
+      </div>
+
+      <div class="list" id="pcList"></div>
+    </section>
+
+    <!-- TAB 2: DRIVE VIEWER -->
+    <section id="driveSection" class="hidden">
+      <div class="toolbar">
+        <div class="chips" id="driveDateChips"></div>
+        <button class="btn btn-outline" id="refreshDriveBtn">Actualizar índice</button>
+      </div>
+      <div class="list" id="driveList"></div>
+    </section>
+  </main>
+
+  <script>
+    const SUPABASE_URL = 'https://ncrlpzwxwylqnmunkszq.supabase.co';
+    const SUPABASE_KEY = 'sb_publishable_9wG4qk_hHjbQpIVED7PITQ_Pwf-9fRe';
+
+    let driveAccessToken = null;
+    let cloudIndex = [];
+    let pcItems = []; // { id, file, sha256, status, reason, thumbUrl, selected, width, height }
+    let pcFilter = 'all';
+    let driveDateFilter = 'all';
+
+    const $ = (id) => document.getElementById(id);
+
+    // Restaurar Web Client ID guardado
+    $('googleWebClientId').value = localStorage.getItem('unialbum_google_web_client_id') || '';
+    $('googleWebClientId').addEventListener('change', (e) => {
+      localStorage.setItem('unialbum_google_web_client_id', e.target.value.trim());
+    });
+
+    function showStatus(msg) {
+      const el = $('statusLine');
+      el.textContent = msg;
+      el.style.display = msg ? 'block' : 'none';
+    }
+
+    function formatMb(bytes) {
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function yearMonthOf(iso) {
+      if (!iso) return 'Sin fecha';
+      const d = new Date(iso);
+      if (isNaN(d)) return 'Sin fecha';
+      return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+    }
+
+    function buildRemotePath(file) {
+      const d = new Date(file.lastModified || Date.now());
+      const y = String(d.getFullYear());
+      const m = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const ss = String(d.getSeconds()).padStart(2, '0');
+      const dot = file.name.lastIndexOf('.');
+      const ext = dot !== -1 ? file.name.slice(dot) : '.jpg';
+      return `${y}/${m}/${y}${m}${day}_${hh}${mm}${ss}${ext}`;
+    }
+
+    async function fetchCloudIndex() {
+      const res = await fetch(
+        `${SUPABASE_URL}/rest/v1/cloud_media_index?select=*&order=captured_at.desc&limit=10000`,
+        {
+          headers: {
+            apikey: SUPABASE_KEY,
+            Authorization: `Bearer ${SUPABASE_KEY}`,
+          },
+        }
+      );
+      if (!res.ok) throw new Error(`Supabase (${res.status}): ${await res.text()}`);
+      cloudIndex = await res.json();
+      return cloudIndex;
+    }
+
+    async function upsertSupabaseRow(row) {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/cloud_media_index?on_conflict=cloud_item_id`, {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify(row),
+      });
+      if (!res.ok) throw new Error(`Supabase upsert (${res.status}): ${await res.text()}`);
+    }
+
+    async function computeSha256(file) {
+      const buf = await file.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    // Google OAuth Web
+    $('connectDriveBtn').addEventListener('click', () => {
+      const clientId = $('googleWebClientId').value.trim();
+      if (!clientId) {
+        alert('Pega primero tu Google Web OAuth Client ID (tipo Aplicación web en Google Cloud Console).');
+        return;
+      }
+      localStorage.setItem('unialbum_google_web_client_id', clientId);
+      const tokenClient = google.accounts.oauth2.initTokenClient({
+        client_id: clientId,
+        scope: 'https://www.googleapis.com/auth/drive.file',
+        callback: (resp) => {
+          if (resp.access_token) {
+            driveAccessToken = resp.access_token;
+            $('driveAuthBadge').textContent = '🟢 Google Drive conectado';
+            $('driveAuthBadge').style.color = '#137333';
+          }
+        },
+      });
+      tokenClient.requestAccessToken({ prompt: 'consent' });
+    });
+
+    async function ensureFolderPath(folders) {
+      let parentId = null;
+      for (const name of folders) {
+        const q = [
+          "mimeType = 'application/vnd.google-apps.folder'",
+          `name = '${name.replace(/'/g, "\\'")}'`,
+          'trashed = false',
+          parentId ? `'${parentId}' in parents` : null,
+        ].filter(Boolean).join(' and ');
+
+        const listRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1`,
+          { headers: { Authorization: `Bearer ${driveAccessToken}` } }
+        );
+        const listData = await listRes.json();
+        if (listData.files && listData.files.length > 0) {
+          parentId = listData.files[0].id;
+          continue;
+        }
+
+        const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${driveAccessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name,
+            mimeType: 'application/vnd.google-apps.folder',
+            ...(parentId ? { parents: [parentId] } : {}),
+          }),
+        });
+        const created = await createRes.json();
+        parentId = created.id;
+      }
+      return parentId;
+    }
+
+    async function uploadFileToDrive(file, remotePath) {
+      const parts = remotePath.split('/').filter(Boolean);
+      const fileName = parts.pop();
+      const parentId = await ensureFolderPath(parts);
+
+      const initRes = await fetch(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${driveAccessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Length': String(file.size),
+          },
+          body: JSON.stringify({
+            name: fileName,
+            ...(parentId ? { parents: [parentId] } : {}),
+          }),
+        }
+      );
+      if (!initRes.ok) throw new Error(`Drive init (${initRes.status}): ${await initRes.text()}`);
+      const uploadUrl = initRes.headers.get('location');
+
+      const putRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        body: file,
+      });
+      if (!putRes.ok) throw new Error(`Drive upload (${putRes.status}): ${await putRes.text()}`);
+      return putRes.json();
+    }
+
+    async function analyzeFiles(fileList) {
+      const files = Array.from(fileList).filter((f) =>
+        f.type.startsWith('image/') || f.type.startsWith('video/')
+      );
+      if (!files.length) return;
+
+      showStatus('Descargando índice de Supabase...');
+      await fetchCloudIndex();
+      const shaSet = new Set(cloudIndex.map((c) => c.sha256));
+
+      pcItems = [];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        showStatus(`Analizando ${i + 1}/${files.length}: ${file.name}`);
+        const sha256 = await computeSha256(file);
+        const isBackedUp = shaSet.has(sha256);
+        pcItems.push({
+          id: `${i}-${file.name}`,
+          file,
+          sha256,
+          status: isBackedUp ? 'safe' : 'new',
+          reason: isBackedUp
+            ? 'Copia exacta (SHA-256) ya respaldada en Google Drive.'
+            : 'Archivo único: no existe en el índice de Google Drive.',
+          thumbUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
+          selected: false,
+        });
+      }
+      showStatus(`Análisis completado: ${pcItems.length} archivo(s) evaluados.`);
+      renderPcList();
+    }
+
+    function renderPcList() {
+      const safeCount = pcItems.filter((i) => i.status === 'safe').length;
+      const newCount = pcItems.filter((i) => i.status === 'new').length;
+      const selectedCount = pcItems.filter((i) => i.selected).length;
+
+      $('pcFilterChips').innerHTML = `
+        <button class="chip ${pcFilter === 'all' ? 'active' : ''}" data-f="all">Todos (${pcItems.length})</button>
+        <button class="chip ${pcFilter === 'new' ? 'active' : ''}" data-f="new">🔵 Nuevos (${newCount})</button>
+        <button class="chip ${pcFilter === 'safe' ? 'active' : ''}" data-f="safe">🟢 Ya en Drive (${safeCount})</button>
+      `;
+      $('pcFilterChips').querySelectorAll('.chip').forEach((btn) => {
+        btn.onclick = () => { pcFilter = btn.dataset.f; renderPcList(); };
+      });
+
+      $('selectNewBtn').disabled = newCount === 0;
+      $('uploadSelectedBtn').disabled = selectedCount === 0;
+      $('uploadSelectedBtn').textContent = `Subir seleccionados (${selectedCount})`;
+
+      const visible = pcFilter === 'all' ? pcItems : pcItems.filter((i) => i.status === pcFilter);
+      $('pcList').innerHTML = visible.length === 0
+        ? '<div style="padding:28px;text-align:center;color:var(--muted);">No hay archivos en esta vista.</div>'
+        : visible.map((item) => `
+          <div class="row">
+            <input type="checkbox" ${item.selected ? 'checked' : ''} data-id="${item.id}" />
+            ${item.thumbUrl
+              ? `<img class="thumb" src="${item.thumbUrl}" alt="" />`
+              : '<div class="thumb">🎬</div>'}
+            <div class="meta">
+              <h3>${item.file.name}</h3>
+              <p>${formatMb(item.file.size)} · ${item.reason}</p>
+            </div>
+            <span class="badge ${item.status === 'safe' ? 'badge-safe' : 'badge-new'}">
+              ${item.status === 'safe' ? '🟢 Respaldado' : '🔵 Nuevo'}
+            </span>
+          </div>
+        `).join('');
+
+      $('pcList').querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+        cb.onchange = () => {
+          const target = pcItems.find((i) => i.id === cb.dataset.id);
+          if (target) target.selected = cb.checked;
+          renderPcList();
+        };
+      });
+    }
+
+    $('selectNewBtn').onclick = () => {
+      pcItems.forEach((i) => { if (i.status === 'new') i.selected = true; });
+      renderPcList();
+    };
+
+    $('uploadSelectedBtn').onclick = async () => {
+      if (!driveAccessToken) {
+        alert('Primero conecta tu cuenta de Google Drive arriba.');
+        return;
+      }
+      const queue = pcItems.filter((i) => i.selected);
+      for (let i = 0; i < queue.length; i++) {
+        const item = queue[i];
+        try {
+          const remotePath = buildRemotePath(item.file);
+          showStatus(`Subiendo ${i + 1}/${queue.length}: ${remotePath}`);
+          const driveItem = await uploadFileToDrive(item.file, remotePath);
+          await upsertSupabaseRow({
+            cloud_item_id: driveItem.id,
+            cloud_path: `/${remotePath}`,
+            file_name: item.file.name,
+            media_type: item.file.type.startsWith('video/') ? 'video' : 'image',
+            size_bytes: item.file.size,
+            sha256: item.sha256,
+            captured_at: new Date(item.file.lastModified || Date.now()).toISOString(),
+            quality_score: 50,
+            uploaded_from_device: 'PC Web',
+          });
+          item.status = 'safe';
+          item.selected = false;
+          item.reason = `Subido e indexado en Google Drive (/${remotePath}).`;
+        } catch (err) {
+          showStatus(`Error subiendo ${item.file.name}: ${err.message}`);
+          return;
+        }
+      }
+      showStatus(`✅ ${queue.length} archivo(s) subidos e indexados en Supabase.`);
+      renderPcList();
+    };
+
+    async function renderDriveTab() {
+      showStatus('Cargando archivos de Google Drive desde Supabase...');
+      await fetchCloudIndex();
+      showStatus('');
+
+      const dates = [...new Set(cloudIndex.map((c) => yearMonthOf(c.captured_at)))].sort().reverse();
+      $('driveDateChips').innerHTML = `
+        <button class="chip ${driveDateFilter === 'all' ? 'active' : ''}" data-d="all">Todas (${cloudIndex.length})</button>
+        ${dates.map((d) => `<button class="chip ${driveDateFilter === d ? 'active' : ''}" data-d="${d}">${d}</button>`).join('')}
+      `;
+      $('driveDateChips').querySelectorAll('.chip').forEach((btn) => {
+        btn.onclick = () => { driveDateFilter = btn.dataset.d; renderDriveTab(); };
+      });
+
+      const visible = driveDateFilter === 'all'
+        ? cloudIndex
+        : cloudIndex.filter((c) => yearMonthOf(c.captured_at) === driveDateFilter);
+
+      $('driveList').innerHTML = visible.length === 0
+        ? '<div style="padding:28px;text-align:center;color:var(--muted);">No hay archivos respaldados en esta fecha.</div>'
+        : visible.map((c) => `
+          <div class="row" style="grid-template-columns: 44px 1fr auto;">
+            <div class="thumb" style="width:40px;height:40px;">${c.media_type === 'video' ? '🎬' : '☁️'}</div>
+            <div class="meta">
+              <h3>${c.cloud_path || c.file_name}</h3>
+              <p>${yearMonthOf(c.captured_at)} · ${formatMb(c.size_bytes || 0)} · Calidad: ${c.quality_score || 0} pts · ${c.uploaded_from_device || 'iPhone'}</p>
+            </div>
+            <span class="badge badge-safe">Indexado</span>
+          </div>
+        `).join('');
+    }
+
+    // Eventos UI
+    $('pickFilesBtn').onclick = () => $('fileInput').click();
+    $('pickFolderBtn').onclick = () => $('folderInput').click();
+    $('fileInput').onchange = (e) => analyzeFiles(e.target.files);
+    $('folderInput').onchange = (e) => analyzeFiles(e.target.files);
+    $('refreshDriveBtn').onclick = renderDriveTab;
+
+    const dz = $('dropzone');
+    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+    dz.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dz.classList.remove('dragover');
+      analyzeFiles(e.dataTransfer.files);
+    });
+
+    $('tabPcBtn').onclick = () => {
+      $('tabPcBtn').classList.add('active');
+      $('tabDriveBtn').classList.remove('active');
+      $('pcSection').classList.remove('hidden');
+      $('driveSection').classList.add('hidden');
+    };
+    $('tabDriveBtn').onclick = () => {
+      $('tabDriveBtn').classList.add('active');
+      $('tabPcBtn').classList.remove('active');
+      $('driveSection').classList.remove('hidden');
+      $('pcSection').classList.add('hidden');
+      renderDriveTab();
+    };
+  </script>
+</body>
+</html>
