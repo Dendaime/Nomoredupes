@@ -35,6 +35,30 @@ class GoogleDriveService {
 
   Future<String?> getAccessToken() => _storage.read(key: _tokenKey);
 
+  /// Renueva el access_token usando el refresh_token guardado en Keychain.
+  Future<String?> refreshAccessToken() async {
+    final refreshToken = await _storage.read(key: _refreshTokenKey);
+    if (refreshToken == null || refreshToken.isEmpty) return null;
+
+    final res = await _http.post(
+      Uri.https('oauth2.googleapis.com', '/token'),
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: {
+        'client_id': clientId,
+        'grant_type': 'refresh_token',
+        'refresh_token': refreshToken,
+      },
+    );
+    if (res.statusCode != 200) return null;
+
+    final payload = jsonDecode(res.body) as Map<String, dynamic>;
+    final newToken = payload['access_token'] as String?;
+    if (newToken != null && newToken.isNotEmpty) {
+      await _storage.write(key: _tokenKey, value: newToken);
+    }
+    return newToken;
+  }
+
   /// Inicia sesión OAuth 2.0 + PKCE con Google.
   Future<bool> signInWithPkce() async {
     if (!isConfigured) return false;
@@ -97,36 +121,51 @@ class GoogleDriveService {
   }
 
   /// Sube un archivo a Google Drive usando Resumable Upload por fragmentos de 5 MiB.
-  /// `remotePath` tiene formato `Nomoredupes/YYYY/MM/archivo.ext`.
+  /// Si el access_token expiró (401), lo renueva automáticamente con refresh_token.
   Future<Map<String, dynamic>> uploadFile({
     required File file,
     required String remotePath,
     void Function(int sentBytes, int totalBytes)? onProgress,
   }) async {
-    final token = await getAccessToken();
+    var token = await getAccessToken();
+    if (token == null || token.isEmpty) {
+      token = await refreshAccessToken();
+    }
     if (token == null || token.isEmpty) {
       throw StateError('No hay sesión activa de Google Drive.');
     }
 
     final segments = remotePath.split('/').where((s) => s.isNotEmpty).toList();
     final fileName = segments.removeLast();
-    final parentId = await _ensureFolderPath(segments, token);
+    var parentId = await _ensureFolderPath(segments, token);
 
     final totalBytes = await file.length();
-    final initRes = await _http.post(
-      Uri.parse(
-        'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable',
-      ),
-      headers: {
-        'Authorization': 'Bearer $token',
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Length': '$totalBytes',
-      },
-      body: jsonEncode({
-        'name': fileName,
-        if (parentId != null) 'parents': [parentId],
-      }),
-    );
+    Future<http.Response> startSession(String activeToken, String? folderId) {
+      return _http.post(
+        Uri.parse(
+          'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable',
+        ),
+        headers: {
+          'Authorization': 'Bearer $activeToken',
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Length': '$totalBytes',
+        },
+        body: jsonEncode({
+          'name': fileName,
+          if (folderId != null) 'parents': [folderId],
+        }),
+      );
+    }
+
+    var initRes = await startSession(token, parentId);
+    if (initRes.statusCode == 401) {
+      final refreshed = await refreshAccessToken();
+      if (refreshed != null && refreshed.isNotEmpty) {
+        token = refreshed;
+        parentId = await _ensureFolderPath(segments, token);
+        initRes = await startSession(token, parentId);
+      }
+    }
 
     if (initRes.statusCode != 200) {
       throw HttpException(
