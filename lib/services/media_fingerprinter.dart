@@ -57,6 +57,10 @@ class MediaFingerprinter {
         hasExif = (make != null && make.isNotEmpty) ||
             (model != null && model.isNotEmpty) ||
             (dateOrig != null && dateOrig.isNotEmpty);
+        if (dateOrig != null && dateOrig.isNotEmpty) {
+          final parsed = _parseExifDateTime(dateOrig);
+          if (parsed != null) capturedAt = parsed;
+        }
         if (model != null && model.isNotEmpty) {
           cameraModel =
               make != null && make.isNotEmpty && !model.startsWith(make)
@@ -146,5 +150,21 @@ class MediaFingerprinter {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Parsea fechas EXIF con formato estándar `YYYY:MM:DD HH:MM:SS`.
+  DateTime? _parseExifDateTime(String raw) {
+    final match = RegExp(
+      r'^(\d{4}):(\d{2}):(\d{2})\s+(\d{2}):(\d{2}):(\d{2})',
+    ).firstMatch(raw);
+    if (match == null) return null;
+    return DateTime(
+      int.parse(match.group(1)!),
+      int.parse(match.group(2)!),
+      int.parse(match.group(3)!),
+      int.parse(match.group(4)!),
+      int.parse(match.group(5)!),
+      int.parse(match.group(6)!),
+    );
   }
 }

@@ -49,14 +49,23 @@ class SyncOrchestrator {
   final GoogleDriveService? googleDrive;
   final SupabaseIndexService? supabaseIndex;
 
-  /// Construye la ruta remota ordenada por año y mes en Google Drive:
-  /// `Nomoredupes/YYYY/MM/<fileName>`
+  /// Construye la ruta remota en Google Drive usando la fecha original de captura:
+  /// `YYYY/MM/YYYYMMDD_HHMMSS.<ext>` (sin prefijo Nomoredupes).
   static String buildRemotePath(MediaFingerprint media) {
     final dt = media.capturedAt ?? DateTime.now();
     final year = dt.year.toString().padLeft(4, '0');
     final month = dt.month.toString().padLeft(2, '0');
-    final safeName = media.fileName.replaceAll(RegExp(r'[/\\:*?"<>|]'), '_');
-    return 'Nomoredupes/$year/$month/$safeName';
+    final day = dt.day.toString().padLeft(2, '0');
+    final hour = dt.hour.toString().padLeft(2, '0');
+    final minute = dt.minute.toString().padLeft(2, '0');
+    final second = dt.second.toString().padLeft(2, '0');
+
+    final dotIdx = media.fileName.lastIndexOf('.');
+    final ext = (dotIdx != -1 && dotIdx < media.fileName.length - 1)
+        ? media.fileName.substring(dotIdx)
+        : (media.mediaType == MediaType.video ? '.mov' : '.jpg');
+
+    return '$year/$month/$year$month${day}_$hour$minute$second$ext';
   }
 
   /// Filtra los elementos que deben subir a Google Drive (🔵 Nuevos y 🟡 Reemplazos).

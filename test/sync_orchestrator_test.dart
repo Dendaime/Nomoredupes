@@ -8,21 +8,21 @@ import 'package:nomoredupes/services/sync_orchestrator.dart';
 
 void main() {
   group('SyncOrchestrator helpers', () {
-    test('buildRemotePath ordena por YYYY/MM y sanitiza caracteres inválidos', () {
+    test('buildRemotePath usa YYYY/MM/YYYYMMDD_HHMMSS.<ext> sin prefijo Nomoredupes', () {
       final media = MediaFingerprint(
         localAssetId: 'a1',
-        fileName: 'IMG:2025/08*01.HEIC',
+        fileName: 'IMG_2025_08_01.HEIC',
         mediaType: MediaType.image,
         sizeBytes: 1024,
         width: 100,
         height: 100,
         sha256: 'abc',
-        capturedAt: DateTime(2025, 8, 1),
+        capturedAt: DateTime(2025, 8, 1, 14, 5, 9),
       );
 
       expect(
         SyncOrchestrator.buildRemotePath(media),
-        'Nomoredupes/2025/08/IMG_2025_08_01.HEIC',
+        '2025/08/20250801_140509.HEIC',
       );
     });
 
