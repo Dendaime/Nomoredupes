@@ -398,10 +398,87 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
     }
   }
 
-  void _openMediaPreview(DedupEvaluation eval) {
+  Future<bool> _uploadSingleItem(DedupEvaluation item) async {
+    final id = item.localMedia.localAssetId;
+    try {
+      if (!_hasCloudCredentials) {
+        final idx = _evaluations.indexWhere(
+          (e) => e.localMedia.localAssetId == id,
+        );
+        if (idx != -1) {
+          final remotePath = SyncOrchestrator.buildRemotePath(item.localMedia);
+          setState(() {
+            _evaluations[idx] = DedupEvaluation(
+              localMedia: item.localMedia,
+              matchedCloudMedia: item.localMedia.copyWith(
+                cloudItemId: 'sim-$id',
+                cloudPath: '/$remotePath',
+              ),
+              status: DedupStatus.backedUpSafeToDelete,
+              reason: 'Subido e indexado en Google Drive (/$remotePath).',
+              hammingDistance: 0,
+              matchLayer: 'uploaded_now',
+            );
+            _selectedIds.remove(id);
+          });
+        }
+        return true;
+      } else {
+        final updated = await _orchestrator.processUploadQueue(
+          evaluations: _evaluations,
+          selectedAssetIds: {id},
+        );
+        if (mounted) {
+          setState(() {
+            _evaluations = updated;
+            _selectedIds.remove(id);
+          });
+        }
+        return true;
+      }
+    } catch (e) {
+      _showMessage('Error subiendo archivo: $e');
+      return false;
+    }
+  }
+
+  Future<bool> _deleteSingleItem(DedupEvaluation item) async {
+    final id = item.localMedia.localAssetId;
+    try {
+      if (!_hasCloudCredentials) {
+        setState(() {
+          _evaluations.removeWhere((e) => e.localMedia.localAssetId == id);
+          _selectedIds.remove(id);
+        });
+        return true;
+      } else {
+        final deleted = await _orchestrator.deleteVerifiedBatch([id]);
+        if (deleted.isEmpty) return false;
+        if (mounted) {
+          setState(() {
+            _evaluations.removeWhere(
+              (e) => deleted.contains(e.localMedia.localAssetId),
+            );
+            _selectedIds.removeAll(deleted);
+          });
+        }
+        return true;
+      }
+    } catch (e) {
+      _showMessage('Error eliminando archivo: $e');
+      return false;
+    }
+  }
+
+  void _openMediaPreview(List<DedupEvaluation> items, int initialIndex) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => _MediaPreviewPage(evaluation: eval),
+        builder: (_) => _MediaPreviewPage(
+          items: List<DedupEvaluation>.from(items),
+          initialIndex: initialIndex,
+          onUpload: _uploadSingleItem,
+          onDelete: _deleteSingleItem,
+        ),
       ),
     );
   }
@@ -868,7 +945,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                       titleAlignment: ListTileTitleAlignment.center,
                       onTap: () => _showDetailsSheet(eval),
                       leading: GestureDetector(
-                        onTap: () => _openMediaPreview(eval),
+                        onTap: () => _openMediaPreview(visibleItems, index),
                         child: _MediaThumbnail(
                           assetId: eval.localMedia.localAssetId,
                           isVideo: eval.localMedia.mediaType == MediaType.video,
@@ -1000,28 +1077,46 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
 }
 
 class _MediaPreviewPage extends StatefulWidget {
-  const _MediaPreviewPage({required this.evaluation});
+  const _MediaPreviewPage({
+    required this.items,
+    required this.initialIndex,
+    required this.onUpload,
+    required this.onDelete,
+  });
 
-  final DedupEvaluation evaluation;
+  final List<DedupEvaluation> items;
+  final int initialIndex;
+  final Future<bool> Function(DedupEvaluation item) onUpload;
+  final Future<bool> Function(DedupEvaluation item) onDelete;
 
   @override
   State<_MediaPreviewPage> createState() => _MediaPreviewPageState();
 }
 
 class _MediaPreviewPageState extends State<_MediaPreviewPage> {
+  late List<DedupEvaluation> _items;
+  late int _currentIndex;
   Uint8List? _imageBytes;
   bool _loading = true;
+  bool _actionBusy = false;
 
   @override
   void initState() {
     super.initState();
-    _loadFullRes();
+    _items = List<DedupEvaluation>.from(widget.items);
+    _currentIndex = widget.initialIndex.clamp(0, _items.length - 1);
+    _loadCurrentImage();
   }
 
-  Future<void> _loadFullRes() async {
+  Future<void> _loadCurrentImage() async {
+    if (_items.isEmpty) return;
+    setState(() {
+      _loading = true;
+      _imageBytes = null;
+    });
     try {
       final asset = await AssetEntity.fromId(
-        widget.evaluation.localMedia.localAssetId,
+        _items[_currentIndex].localMedia.localAssetId,
       );
       final bytes = await asset?.thumbnailDataWithSize(
         const ThumbnailSize(1600, 1600),
@@ -1038,32 +1133,140 @@ class _MediaPreviewPageState extends State<_MediaPreviewPage> {
     }
   }
 
+  void _goTo(int nextIndex) {
+    if (_actionBusy || nextIndex < 0 || nextIndex >= _items.length) return;
+    setState(() => _currentIndex = nextIndex);
+    _loadCurrentImage();
+  }
+
+  Future<void> _handleUpload() async {
+    if (_actionBusy || _items.isEmpty) return;
+    setState(() => _actionBusy = true);
+    final ok = await widget.onUpload(_items[_currentIndex]);
+    if (!mounted) return;
+    setState(() => _actionBusy = false);
+    if (ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Subido a Google Drive.'),
+          duration: Duration(seconds: 1),
+        ),
+      );
+      if (_currentIndex + 1 < _items.length) {
+        _goTo(_currentIndex + 1);
+      } else {
+        Navigator.of(context).pop();
+      }
+    }
+  }
+
+  Future<void> _handleDelete() async {
+    if (_actionBusy || _items.isEmpty) return;
+    setState(() => _actionBusy = true);
+    final ok = await widget.onDelete(_items[_currentIndex]);
+    if (!mounted) return;
+    setState(() => _actionBusy = false);
+    if (ok) {
+      _items.removeAt(_currentIndex);
+      if (_items.isEmpty) {
+        Navigator.of(context).pop();
+        return;
+      }
+      if (_currentIndex >= _items.length) {
+        _currentIndex = _items.length - 1;
+      }
+      setState(() {});
+      _loadCurrentImage();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final media = widget.evaluation.localMedia;
+    if (_items.isEmpty) {
+      return const Scaffold(backgroundColor: Colors.black);
+    }
+    final media = _items[_currentIndex].localMedia;
+    final hasPrev = _currentIndex > 0;
+    final hasNext = _currentIndex < _items.length - 1;
+
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
         title: Text(
-          media.fileName.isEmpty ? 'Vista previa' : media.fileName,
+          '${_currentIndex + 1}/${_items.length} · ${media.fileName.isEmpty ? "Vista previa" : media.fileName}',
           overflow: TextOverflow.ellipsis,
         ),
       ),
-      body: Center(
-        child: _loading
-            ? const CircularProgressIndicator(color: Colors.white)
-            : _imageBytes == null
-                ? const Text(
-                    'Vista previa no disponible en modo simulación.',
-                    style: TextStyle(color: Colors.white70),
-                  )
-                : InteractiveViewer(
-                    minScale: 1.0,
-                    maxScale: 5.0,
-                    child: Image.memory(_imageBytes!, fit: BoxFit.contain),
-                  ),
+      body: Stack(
+        children: [
+          Center(
+            child: _loading
+                ? const CircularProgressIndicator(color: Colors.white)
+                : _imageBytes == null
+                    ? const Text(
+                        'Vista previa no disponible en modo simulación.',
+                        style: TextStyle(color: Colors.white70),
+                      )
+                    : InteractiveViewer(
+                        key: ValueKey(media.localAssetId),
+                        minScale: 1.0,
+                        maxScale: 5.0,
+                        child: Image.memory(_imageBytes!, fit: BoxFit.contain),
+                      ),
+          ),
+          if (_actionBusy)
+            const ColoredBox(
+              color: Colors.black45,
+              child: Center(
+                child: CircularProgressIndicator(color: Colors.white),
+              ),
+            ),
+        ],
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Container(
+          color: Colors.black87,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              IconButton(
+                tooltip: 'Anterior',
+                onPressed: hasPrev && !_actionBusy
+                    ? () => _goTo(_currentIndex - 1)
+                    : null,
+                color: Colors.white,
+                disabledColor: Colors.white24,
+                icon: const Icon(Icons.chevron_left, size: 32),
+              ),
+              FilledButton.icon(
+                onPressed: _actionBusy ? null : _handleUpload,
+                icon: const Icon(Icons.cloud_upload_outlined),
+                label: const Text('Cargar'),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: _actionBusy ? null : _handleDelete,
+                style: FilledButton.styleFrom(
+                  backgroundColor: Colors.red.shade900,
+                  foregroundColor: Colors.white,
+                ),
+                icon: const Icon(Icons.delete_outline),
+                label: const Text('Eliminar'),
+              ),
+              IconButton(
+                tooltip: 'Siguiente',
+                onPressed: hasNext && !_actionBusy
+                    ? () => _goTo(_currentIndex + 1)
+                    : null,
+                color: Colors.white,
+                disabledColor: Colors.white24,
+                icon: const Icon(Icons.chevron_right, size: 32),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
