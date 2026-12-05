@@ -15,7 +15,8 @@ const _supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
 const _googleClientId = String.fromEnvironment('GOOGLE_CLIENT_ID');
 const _googleRedirectUri = String.fromEnvironment(
   'GOOGLE_REDIRECT_URI',
-  defaultValue: 'nomoredupes://auth',
+  defaultValue:
+      'com.googleusercontent.apps.860329180091-er79cpr7gjg0dhbd8doq0lnnua7sp6b9:/oauth2redirect',
 );
 
 Future<void> main() async {

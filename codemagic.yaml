@@ -11,7 +11,7 @@ workflows:
         SUPABASE_URL: ""
         SUPABASE_ANON_KEY: ""
         GOOGLE_CLIENT_ID: ""
-        GOOGLE_REDIRECT_URI: "nomoredupes://auth"
+        GOOGLE_REDIRECT_URI: "com.googleusercontent.apps.860329180091-er79cpr7gjg0dhbd8doq0lnnua7sp6b9:/oauth2redirect"
     scripts:
       - name: Get Flutter dependencies
         script: flutter pub get
