@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'core/dedup_engine.dart';
@@ -431,6 +432,30 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
     }
   }
 
+  Future<void> _shareAssetIds(Iterable<String> assetIds) async {
+    if (assetIds.isEmpty || _isBusy) return;
+    setState(() => _isBusy = true);
+    try {
+      final files = <XFile>[];
+      for (final id in assetIds) {
+        final asset = await AssetEntity.fromId(id);
+        final file = await (asset?.originFile ?? asset?.file);
+        if (file != null && await file.exists()) {
+          files.add(XFile(file.path));
+        }
+      }
+      if (files.isEmpty) {
+        _showMessage('No se pudieron preparar archivos para compartir.');
+        return;
+      }
+      await Share.shareXFiles(files);
+    } catch (e) {
+      _showMessage('Error al compartir: $e');
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
   Future<void> _syncChanges() async {
     if (!_hasCloudCredentials) {
       _showMessage('Sync Google Drive simulado: índice al día (0 cambios).');
@@ -687,15 +712,23 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                   Expanded(
                     child: FilledButton.icon(
                       onPressed: _isBusy ? null : _uploadSelected,
-                      icon: const Icon(Icons.cloud_upload_outlined),
+                      icon: const Icon(Icons.cloud_upload_outlined, size: 18),
                       label: Text('Subir (${_selectedIds.length})'),
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 6),
+                  IconButton.filledTonal(
+                    tooltip: 'Compartir (${_selectedIds.length})',
+                    onPressed: _isBusy
+                        ? null
+                        : () => _shareAssetIds(_selectedIds),
+                    icon: const Icon(Icons.ios_share),
+                  ),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: FilledButton.tonalIcon(
                       onPressed: _isBusy ? null : _deleteSelected,
-                      icon: const Icon(Icons.delete_outline),
+                      icon: const Icon(Icons.delete_outline, size: 18),
                       label: Text('Eliminar (${_selectedIds.length})'),
                     ),
                   ),
@@ -1245,6 +1278,21 @@ class _MediaPreviewPageState extends State<_MediaPreviewPage> {
           '${_currentIndex + 1}/${_items.length} · ${media.fileName.isEmpty ? "Vista previa" : media.fileName}',
           overflow: TextOverflow.ellipsis,
         ),
+        actions: [
+          IconButton(
+            tooltip: 'Compartir',
+            onPressed: _actionBusy
+                ? null
+                : () async {
+                    final asset = await AssetEntity.fromId(media.localAssetId);
+                    final file = await (asset?.originFile ?? asset?.file);
+                    if (file != null && await file.exists()) {
+                      await Share.shareXFiles([XFile(file.path)]);
+                    }
+                  },
+            icon: const Icon(Icons.ios_share),
+          ),
+        ],
       ),
       body: Stack(
         children: [
