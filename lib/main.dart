@@ -36,10 +36,10 @@ class NomoredupesApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Nomoredupes',
+      title: 'UniAlbum',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF1A73E8),
+        colorSchemeSeed: const Color(0xFF1E8E3E),
         useMaterial3: true,
       ),
       home: const PrototypeDashboardPage(),
@@ -488,7 +488,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Nomoredupes'),
+        title: const Text('UniAlbum'),
         actions: [
           IconButton(
             tooltip: 'Sincronizar cambios Google Drive',
