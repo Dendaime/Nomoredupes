@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -7,8 +8,8 @@ import 'package:http/http.dart' as http;
 import '../models/media_fingerprint.dart';
 
 /// Clasificador inteligente dinámico de fotos y videos:
-/// - Genera etiquetas dinámicas en español (1-2 palabras) según el contenido real
-///   de cada imagen usando Gemini Vision.
+/// - Genera etiquetas dinámicas en español (1-2 palabras) en lotes de hasta 10
+///   miniaturas por llamada a Gemini Vision (10x más rápido).
 /// - Mantiene una heurística local instantánea como punto de partida offline.
 class SmartClassifier {
   SmartClassifier({
@@ -47,69 +48,87 @@ class SmartClassifier {
     return 'Sin clasificar';
   }
 
-  /// Clasificación visual dinámica con Gemini Vision (devuelve 1 etiqueta corta en español).
-  Future<String> classifyWithVision({
-    required MediaFingerprint media,
-    required Uint8List thumbnailBytes,
-  }) async {
-    if (!hasVisionAi || media.mediaType == MediaType.video) {
-      return classifyHeuristic(media);
+  /// Clasifica un lote de hasta 10 imágenes en UNA sola llamada a Gemini Vision.
+  /// Devuelve la lista de etiquetas en el mismo orden que `thumbnails`.
+  /// Lanza [HttpException] con el detalle real si la API key o el modelo fallan.
+  Future<List<String>> classifyBatchWithVision(
+    List<Uint8List> thumbnails,
+  ) async {
+    if (!hasVisionAi || thumbnails.isEmpty) {
+      return List.filled(thumbnails.length, 'Sin clasificar');
     }
 
-    try {
-      final uri = Uri.parse(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$geminiApiKey',
-      );
-      final response = await _http.post(
-        uri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'contents': [
-            {
-              'parts': [
-                {
-                  'text':
-                      'Observa esta foto y asigna UNA sola categoría corta en español '
-                          '(1 o 2 palabras, con mayúscula inicial, sin punto final ni explicaciones). '
-                          'Ejemplos de categorías útiles: Mercadería (si ves bebidas, botellas, packs, pallets, '
-                          'cajas, estanterías o un depósito de distribución), Comprobantes (facturas, tickets, '
-                          'remitos, documentos, transferencias), Capturas (capturas de pantalla), Memes, '
-                          'Dibujos, Personas, Paisajes, Viajes, Comida, Mascotas, Vehículos. '
-                          'Si la foto pertenece a otro tema claro, crea la categoría adecuada dinámicamente.',
-                },
-                {
-                  'inline_data': {
-                    'mime_type': 'image/jpeg',
-                    'data': base64Encode(thumbnailBytes),
-                  },
-                },
-              ],
-            },
-          ],
-        }),
-      );
+    final parts = <Map<String, dynamic>>[
+      {
+        'text':
+            'Vas a ver ${thumbnails.length} imágenes numeradas en orden (1 a ${thumbnails.length}). '
+                'Para CADA imagen, asigna UNA categoría corta en español (1 o 2 palabras, '
+                'mayúscula inicial). Ejemplos: Mercadería (bebidas, botellas, packs, pallets, '
+                'cajas, estanterías, depósito de distribución), Comprobantes (facturas, tickets, '
+                'remitos, documentos, transferencias), Capturas, Memes, Dibujos, Personas, '
+                'Paisajes, Viajes, Comida, Mascotas, Vehículos; o crea la categoría que mejor '
+                'corresponda dinámicamente.\n'
+                'RESPONDE ÚNICAMENTE un JSON array de exactamente ${thumbnails.length} strings, '
+                'sin markdown ni texto extra. Ejemplo: ["Mercadería", "Comprobantes"]',
+      },
+      for (final bytes in thumbnails)
+        {
+          'inline_data': {
+            'mime_type': 'image/jpeg',
+            'data': base64Encode(bytes),
+          },
+        },
+    ];
 
-      if (response.statusCode == 200) {
-        final json = jsonDecode(response.body) as Map<String, dynamic>;
-        final raw = (json['candidates']?[0]?['content']?['parts']?[0]?['text']
-                as String?)
-            ?.trim();
-        if (raw != null && raw.isNotEmpty) {
-          final cleaned = raw
-              .split('\n')
-              .first
-              .replaceAll(RegExp(r'[*_`".:]'), '')
-              .trim();
-          if (cleaned.isNotEmpty && cleaned.length <= 28) {
-            return cleaned;
-          }
-        }
+    final uri = Uri.parse(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$geminiApiKey',
+    );
+    final response = await _http.post(
+      uri,
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'contents': [
+          {'parts': parts},
+        ],
+        'generationConfig': {
+          'responseMimeType': 'application/json',
+        },
+      }),
+    );
+
+    if (response.statusCode != 200) {
+      String detail = response.body;
+      try {
+        final err = jsonDecode(response.body) as Map<String, dynamic>;
+        detail = (err['error']?['message'] ?? response.body).toString();
+      } catch (_) {}
+      throw HttpException(
+        'Gemini API error (${response.statusCode}): $detail',
+      );
+    }
+
+    final json = jsonDecode(response.body) as Map<String, dynamic>;
+    final rawText = (json['candidates']?[0]?['content']?['parts']?[0]?['text']
+            as String?)
+        ?.trim();
+    if (rawText == null || rawText.isEmpty) {
+      throw const FormatException('Gemini devolvió una respuesta vacía.');
+    }
+
+    final cleanedJson = rawText
+        .replaceAll(RegExp(r'^```json\s*'), '')
+        .replaceAll(RegExp(r'^```\s*'), '')
+        .replaceAll(RegExp(r'\s*```$'), '')
+        .trim();
+
+    final decoded = jsonDecode(cleanedJson) as List<dynamic>;
+    return List<String>.generate(thumbnails.length, (i) {
+      if (i < decoded.length) {
+        final tag = decoded[i].toString().trim();
+        if (tag.isNotEmpty) return tag;
       }
-    } catch (_) {
-      // Fallback silencioso a heurística local
-    }
-
-    return classifyHeuristic(media);
+      return 'Otros';
+    });
   }
 
   /// Devuelve un ícono acorde a la etiqueta dinámica.

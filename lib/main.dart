@@ -140,7 +140,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         .toList();
 
     if (pending.isEmpty) {
-      _showMessage('Todas las fotos visibles ya fueron clasificadas con IA.');
+      _showMessage('Todas las fotos ya fueron clasificadas con IA.');
       return;
     }
 
@@ -149,43 +149,58 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
       _progress = SyncProgress(
         processed: 0,
         total: pending.length,
-        currentFileName: 'Iniciando Gemini Vision...',
+        currentFileName: 'Preparando lotes para Gemini...',
         stage: 'Clasificando con IA',
       );
     });
 
+    const batchSize = 10;
+    var classifiedCount = 0;
+
     try {
-      for (var i = 0; i < pending.length; i++) {
-        final media = pending[i].localMedia;
+      for (var start = 0; start < pending.length; start += batchSize) {
+        final end = (start + batchSize).clamp(0, pending.length);
+        final chunk = pending.sublist(start, end);
+
+        final batchIds = <String>[];
+        final batchThumbs = <Uint8List>[];
+
+        for (final eval in chunk) {
+          final asset = await AssetEntity.fromId(eval.localMedia.localAssetId);
+          final thumb = await asset?.thumbnailDataWithSize(
+            const ThumbnailSize(256, 256),
+            format: ThumbnailFormat.jpeg,
+            quality: 70,
+          );
+          if (thumb != null) {
+            batchIds.add(eval.localMedia.localAssetId);
+            batchThumbs.add(thumb);
+          }
+        }
+
+        if (batchThumbs.isNotEmpty) {
+          final tags = await _classifier.classifyBatchWithVision(batchThumbs);
+          for (var i = 0; i < batchIds.length; i++) {
+            _tagsByAssetId[batchIds[i]] = tags[i];
+            _aiClassifiedIds.add(batchIds[i]);
+            classifiedCount++;
+          }
+        }
+
         if (mounted) {
           setState(() {
             _progress = SyncProgress(
-              processed: i + 1,
+              processed: end,
               total: pending.length,
-              currentFileName: media.fileName,
+              currentFileName: 'Lote $end/${pending.length}',
               stage: 'Clasificando con IA',
             );
           });
         }
-
-        final asset = await AssetEntity.fromId(media.localAssetId);
-        final thumb = await asset?.thumbnailDataWithSize(
-          const ThumbnailSize(256, 256),
-          format: ThumbnailFormat.jpeg,
-          quality: 75,
-        );
-        if (thumb == null) continue;
-
-        final tag = await _classifier.classifyWithVision(
-          media: media,
-          thumbnailBytes: thumb,
-        );
-        _tagsByAssetId[media.localAssetId] = tag;
-        _aiClassifiedIds.add(media.localAssetId);
       }
-      _showMessage('IA clasificó ${pending.length} foto(s) dinámicamente.');
+      _showMessage('IA clasificó $classifiedCount foto(s) dinámicamente.');
     } catch (e) {
-      _showMessage('Error clasificando con IA: $e');
+      _showMessage('Error IA: $e');
     } finally {
       if (mounted) {
         setState(() {
