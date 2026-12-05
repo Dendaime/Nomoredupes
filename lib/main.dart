@@ -131,6 +131,27 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         _classifier.classifyHeuristic(media);
   }
 
+  Map<String, int> _computeRawTagCounts(Iterable<MediaFingerprint> items) {
+    final counts = <String, int>{};
+    for (final m in items) {
+      final tag = _tagOf(m);
+      counts[tag] = (counts[tag] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  /// Agrupa en "Otros" cualquier categoría dinámica que no supere las 5 coincidencias.
+  String _displayTagOf(
+    MediaFingerprint media,
+    Map<String, int> rawCounts,
+  ) {
+    final raw = _tagOf(media);
+    if (raw == 'Videos' || raw == 'Sin clasificar' || raw == 'Otros') {
+      return raw;
+    }
+    return (rawCounts[raw] ?? 0) > 5 ? raw : 'Otros';
+  }
+
   Future<void> _setKeepAwake(bool enabled) async {
     try {
       if (enabled) {
@@ -781,13 +802,18 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         ? _evaluations.map((e) => e.localMedia).toList()
         : _driveItems;
 
+    final rawCounts = _computeRawTagCounts(sourceItems);
     final tagCounts = <String, int>{};
     for (final m in sourceItems) {
-      final tag = _tagOf(m);
-      tagCounts[tag] = (tagCounts[tag] ?? 0) + 1;
+      final displayTag = _displayTagOf(m, rawCounts);
+      tagCounts[displayTag] = (tagCounts[displayTag] ?? 0) + 1;
     }
     final sortedTags = tagCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
+      ..sort((a, b) {
+        if (a.key == 'Otros') return 1;
+        if (b.key == 'Otros') return -1;
+        return b.value.compareTo(a.value);
+      });
 
     return Drawer(
       child: SafeArea(
@@ -880,9 +906,13 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
   }
 
   Widget _buildDeviceTab() {
+    final rawCounts = _computeRawTagCounts(
+      _evaluations.map((e) => e.localMedia),
+    );
     final visibleItems = _evaluations.where((e) {
       if (_statusFilter != null && e.status != _statusFilter) return false;
-      if (_tagFilter != null && _tagOf(e.localMedia) != _tagFilter) {
+      if (_tagFilter != null &&
+          _displayTagOf(e.localMedia, rawCounts) != _tagFilter) {
         return false;
       }
       return true;
@@ -1082,6 +1112,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
   }
 
   Widget _buildDriveTab() {
+    final rawCounts = _computeRawTagCounts(_driveItems);
     final dateBuckets = _driveItems
         .map((m) => _yearMonthOf(m.capturedAt))
         .toSet()
@@ -1093,7 +1124,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
           _yearMonthOf(m.capturedAt) != _driveDateFilter) {
         return false;
       }
-      if (_tagFilter != null && _tagOf(m) != _tagFilter) {
+      if (_tagFilter != null && _displayTagOf(m, rawCounts) != _tagFilter) {
         return false;
       }
       return true;
