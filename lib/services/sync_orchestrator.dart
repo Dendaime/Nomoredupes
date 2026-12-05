@@ -91,6 +91,21 @@ class SyncOrchestrator {
     }
 
     final assets = await photoLibrary.fetchAllAssets();
+
+    // Descargamos el índice de la nube en UNA sola llamada HTTP para evitar
+    // cientos de sockets abiertos en iOS (Bad file descriptor) y acelerar 100x.
+    onProgress?.call(
+      SyncProgress(
+        processed: 0,
+        total: assets.length,
+        currentFileName: 'Descargando índice de la nube...',
+        stage: 'Conectando',
+      ),
+    );
+    final cloudIndex = supabaseIndex != null
+        ? await supabaseIndex!.fetchAllCloudMedia(limit: 10000)
+        : const <MediaFingerprint>[];
+
     final results = <DedupEvaluation>[];
 
     for (var i = 0; i < assets.length; i++) {
@@ -107,11 +122,7 @@ class SyncOrchestrator {
       final fp = await fingerprinter.fingerprintAsset(asset);
       if (fp == null) continue;
 
-      final cloudCandidates = supabaseIndex != null
-          ? await supabaseIndex!.findSimilarMedia(fp)
-          : const <MediaFingerprint>[];
-
-      final eval = engine.evaluate(local: fp, cloudIndex: cloudCandidates);
+      final eval = engine.evaluate(local: fp, cloudIndex: cloudIndex);
       results.add(eval);
     }
 
