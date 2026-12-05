@@ -130,7 +130,7 @@ class DedupEngine {
           localMedia: localScored,
           matchedCloudMedia: cloud,
           status: DedupStatus.backedUpSafeToDelete,
-          reason: 'Copia exacta (SHA-256) ya respaldada en OneDrive.',
+          reason: 'Copia exacta (SHA-256) ya respaldada en Google Drive.',
           hammingDistance: 0,
           matchLayer: 'exact_sha256',
         );
@@ -172,7 +172,7 @@ class DedupEngine {
       return DedupEvaluation(
         localMedia: localScored,
         status: DedupStatus.newUnique,
-        reason: 'Archivo único: no existe en el índice de OneDrive.',
+        reason: 'Archivo único: no existe en el índice de Google Drive.',
       );
     }
 
@@ -209,7 +209,7 @@ class DedupEngine {
       matchedCloudMedia: bestMatch.copyWith(qualityScore: cloudScore),
       status: DedupStatus.backedUpSafeToDelete,
       reason:
-          'Duplicado perceptual (Hamming $bestDistance) con versión igual o superior en OneDrive ($cloudScore pts).',
+          'Duplicado perceptual (Hamming $bestDistance) con versión igual o superior en Google Drive ($cloudScore pts).',
       hammingDistance: bestDistance,
       matchLayer: bestLayer,
     );

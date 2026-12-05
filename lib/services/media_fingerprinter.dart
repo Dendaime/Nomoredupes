@@ -34,7 +34,10 @@ class MediaFingerprinter {
     final isVideo = asset.type == AssetType.video;
     final sizeBytes = await file.length();
     final sha256Hex = await engine.computeFileSha256Chunked(file);
-    final fileName = asset.title ?? file.uri.pathSegments.last;
+    final rawTitle = asset.title?.trim();
+    final fileName = (rawTitle != null && rawTitle.isNotEmpty)
+        ? rawTitle
+        : file.uri.pathSegments.last;
 
     var hasExif = false;
     String? cameraModel;
