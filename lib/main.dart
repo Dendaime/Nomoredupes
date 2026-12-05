@@ -1,4 +1,7 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'core/dedup_engine.dart';
@@ -634,15 +637,10 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
 
                 return ListTile(
                   onTap: () => _showDetailsSheet(eval),
-                  leading: CircleAvatar(
-                    backgroundColor:
-                        _statusColor(eval.status).withValues(alpha: 0.18),
-                    child: Icon(
-                      eval.localMedia.mediaType == MediaType.video
-                          ? Icons.videocam
-                          : Icons.photo,
-                      color: _statusColor(eval.status),
-                    ),
+                  leading: _MediaThumbnail(
+                    assetId: eval.localMedia.localAssetId,
+                    isVideo: eval.localMedia.mediaType == MediaType.video,
+                    statusColor: _statusColor(eval.status),
                   ),
                   title: Text(eval.localMedia.fileName),
                   subtitle: Text(
@@ -699,6 +697,108 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
       case DedupStatus.reviewRequired:
         return Colors.deepOrange;
     }
+  }
+}
+
+class _MediaThumbnail extends StatefulWidget {
+  const _MediaThumbnail({
+    required this.assetId,
+    required this.isVideo,
+    required this.statusColor,
+  });
+
+  final String assetId;
+  final bool isVideo;
+  final Color statusColor;
+
+  static final Map<String, Uint8List?> _memoryCache = {};
+
+  @override
+  State<_MediaThumbnail> createState() => _MediaThumbnailState();
+}
+
+class _MediaThumbnailState extends State<_MediaThumbnail> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadThumbnail();
+  }
+
+  @override
+  void didUpdateWidget(covariant _MediaThumbnail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.assetId != widget.assetId) {
+      _loadThumbnail();
+    }
+  }
+
+  Future<void> _loadThumbnail() async {
+    if (_MediaThumbnail._memoryCache.containsKey(widget.assetId)) {
+      if (mounted) {
+        setState(() => _bytes = _MediaThumbnail._memoryCache[widget.assetId]);
+      }
+      return;
+    }
+
+    try {
+      final asset = await AssetEntity.fromId(widget.assetId);
+      final data = await asset?.thumbnailDataWithSize(
+        const ThumbnailSize.square(128),
+        quality: 80,
+      );
+      _MediaThumbnail._memoryCache[widget.assetId] = data;
+      if (mounted) setState(() => _bytes = data);
+    } catch (_) {
+      _MediaThumbnail._memoryCache[widget.assetId] = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 52,
+      height: 52,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: _bytes != null
+                ? Image.memory(_bytes!, fit: BoxFit.cover)
+                : Container(
+                    color: widget.statusColor.withValues(alpha: 0.16),
+                    child: Icon(
+                      widget.isVideo ? Icons.videocam : Icons.photo,
+                      color: widget.statusColor,
+                    ),
+                  ),
+          ),
+          if (widget.isVideo)
+            const Center(
+              child: Icon(
+                Icons.play_circle_fill,
+                color: Colors.white70,
+                size: 22,
+              ),
+            ),
+          Positioned(
+            right: 2,
+            bottom: 2,
+            child: Container(
+              width: 12,
+              height: 12,
+              decoration: BoxDecoration(
+                color: widget.statusColor,
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white, width: 1.5),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 
