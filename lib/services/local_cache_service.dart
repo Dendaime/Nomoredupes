@@ -9,6 +9,7 @@ class LocalCacheService {
   LocalCacheService({Database? database}) : _db = database;
 
   static const _table = 'local_media_cache';
+  static const _aiTagsTable = 'ai_tags_cache';
   Database? _db;
 
   Future<Database> _getDb() async {
@@ -17,7 +18,7 @@ class LocalCacheService {
     final fullPath = p.join(dbPath, 'nomoredupes_cache.db');
     _db = await openDatabase(
       fullPath,
-      version: 1,
+      version: 2,
       onCreate: (db, version) async {
         await db.execute('''
           create table $_table (
@@ -39,6 +40,22 @@ class LocalCacheService {
             quality_score int not null default 0
           )
         ''');
+        await db.execute('''
+          create table $_aiTagsTable (
+            local_asset_id text primary key,
+            tag text not null
+          )
+        ''');
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await db.execute('''
+            create table if not exists $_aiTagsTable (
+              local_asset_id text primary key,
+              tag text not null
+            )
+          ''');
+        }
       },
     );
     return _db!;
@@ -112,12 +129,36 @@ class LocalCacheService {
     );
   }
 
+  Future<Map<String, String>> loadAllAiTags() async {
+    final db = await _getDb();
+    final rows = await db.query(_aiTagsTable);
+    return {
+      for (final row in rows)
+        row['local_asset_id'] as String: row['tag'] as String,
+    };
+  }
+
+  Future<void> saveAiTags(Map<String, String> tags) async {
+    if (tags.isEmpty) return;
+    final db = await _getDb();
+    final batch = db.batch();
+    for (final entry in tags.entries) {
+      batch.insert(
+        _aiTagsTable,
+        {'local_asset_id': entry.key, 'tag': entry.value},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
   Future<void> deleteByAssetIds(List<String> assetIds) async {
     if (assetIds.isEmpty) return;
     final db = await _getDb();
     final batch = db.batch();
     for (final id in assetIds) {
       batch.delete(_table, where: 'local_asset_id = ?', whereArgs: [id]);
+      batch.delete(_aiTagsTable, where: 'local_asset_id = ?', whereArgs: [id]);
     }
     await batch.commit(noResult: true);
   }

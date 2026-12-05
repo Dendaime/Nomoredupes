@@ -111,10 +111,23 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
     );
 
     _checkGoogleDriveSession();
+    _loadSavedAiTags();
     if (!_hasCloudCredentials) {
       _evaluations = _buildSimulatedEvaluations();
       _classifyAllLocal(_evaluations);
     }
+  }
+
+  Future<void> _loadSavedAiTags() async {
+    try {
+      final saved = await _cache.loadAllAiTags();
+      if (saved.isNotEmpty && mounted) {
+        setState(() {
+          _tagsByAssetId.addAll(saved);
+          _aiClassifiedIds.addAll(saved.keys);
+        });
+      }
+    } catch (_) {}
   }
 
   void _classifyAllLocal(List<DedupEvaluation> evals) {
@@ -238,11 +251,14 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
           }
 
           if (tags != null) {
+            final batchSaved = <String, String>{};
             for (var i = 0; i < batchIds.length; i++) {
               _tagsByAssetId[batchIds[i]] = tags[i];
               _aiClassifiedIds.add(batchIds[i]);
+              batchSaved[batchIds[i]] = tags[i];
               classifiedCount++;
             }
+            await _cache.saveAiTags(batchSaved);
           }
         }
 
