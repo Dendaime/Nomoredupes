@@ -3,13 +3,13 @@ enum MediaType { image, video }
 
 /// Estado resultante tras comparar un archivo local contra el índice de la nube.
 enum DedupStatus {
-  /// 🟢 Exacto o copia de menor calidad: la versión maestra ya está en OneDrive.
+  /// 🟢 Exacto o copia de menor calidad: la versión maestra ya está en Google Drive.
   backedUpSafeToDelete,
 
-  /// 🟡 En OneDrive solo existe una copia comprimida y el iPhone tiene el original superior.
+  /// 🟡 En Google Drive solo existe una copia comprimida y el iPhone tiene el original superior.
   superiorReplacementAvailable,
 
-  /// 🔵 No existe en el índice: encolar para subida a OneDrive.
+  /// 🔵 No existe en el índice: encolar para subida a Google Drive.
   newUnique,
 
   /// 🟠 Similitud alta (Hamming 7..10, posible recorte o ráfaga): requiere revisión manual.
@@ -33,8 +33,8 @@ class MediaFingerprint {
     this.hasExif = false,
     this.cameraModel,
     this.capturedAt,
-    this.onedriveItemId,
-    this.onedrivePath,
+    this.cloudItemId,
+    this.cloudPath,
     this.qualityScore = 0,
   });
 
@@ -52,16 +52,16 @@ class MediaFingerprint {
   final bool hasExif;
   final String? cameraModel;
   final DateTime? capturedAt;
-  final String? onedriveItemId;
-  final String? onedrivePath;
+  final String? cloudItemId;
+  final String? cloudPath;
   final int qualityScore;
 
   int get megapixelsRaw => width * height;
 
   MediaFingerprint copyWith({
     int? qualityScore,
-    String? onedriveItemId,
-    String? onedrivePath,
+    String? cloudItemId,
+    String? cloudPath,
   }) {
     return MediaFingerprint(
       localAssetId: localAssetId,
@@ -78,16 +78,16 @@ class MediaFingerprint {
       hasExif: hasExif,
       cameraModel: cameraModel,
       capturedAt: capturedAt,
-      onedriveItemId: onedriveItemId ?? this.onedriveItemId,
-      onedrivePath: onedrivePath ?? this.onedrivePath,
+      cloudItemId: cloudItemId ?? this.cloudItemId,
+      cloudPath: cloudPath ?? this.cloudPath,
       qualityScore: qualityScore ?? this.qualityScore,
     );
   }
 
   Map<String, dynamic> toSupabaseRow({String? uploadedFromDevice}) {
     return {
-      'onedrive_item_id': onedriveItemId,
-      'onedrive_path': onedrivePath,
+      'cloud_item_id': cloudItemId,
+      'cloud_path': cloudPath,
       'file_name': fileName,
       'media_type': mediaType == MediaType.image ? 'image' : 'video',
       'size_bytes': sizeBytes,
@@ -108,7 +108,7 @@ class MediaFingerprint {
 
   factory MediaFingerprint.fromSupabaseRow(Map<String, dynamic> row) {
     return MediaFingerprint(
-      localAssetId: (row['id'] ?? row['onedrive_item_id'] ?? '').toString(),
+      localAssetId: (row['id'] ?? row['cloud_item_id'] ?? '').toString(),
       fileName: (row['file_name'] ?? '').toString(),
       mediaType: row['media_type'] == 'video' ? MediaType.video : MediaType.image,
       sizeBytes: (row['size_bytes'] as num?)?.toInt() ?? 0,
@@ -124,8 +124,8 @@ class MediaFingerprint {
       capturedAt: row['captured_at'] != null
           ? DateTime.tryParse(row['captured_at'].toString())
           : null,
-      onedriveItemId: row['onedrive_item_id'] as String?,
-      onedrivePath: row['onedrive_path'] as String?,
+      cloudItemId: row['cloud_item_id'] as String?,
+      cloudPath: row['cloud_path'] as String?,
       qualityScore: (row['quality_score'] as num?)?.toInt() ?? 0,
     );
   }

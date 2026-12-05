@@ -10,8 +10,8 @@ workflows:
       vars:
         SUPABASE_URL: ""
         SUPABASE_ANON_KEY: ""
-        ONEDRIVE_CLIENT_ID: ""
-        ONEDRIVE_REDIRECT_URI: "nomoredupes://auth"
+        GOOGLE_CLIENT_ID: ""
+        GOOGLE_REDIRECT_URI: "nomoredupes://auth"
     scripts:
       - name: Get Flutter dependencies
         script: flutter pub get
@@ -26,8 +26,8 @@ workflows:
           flutter build ios --release --no-codesign \
             --dart-define=SUPABASE_URL=$SUPABASE_URL \
             --dart-define=SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY \
-            --dart-define=ONEDRIVE_CLIENT_ID=$ONEDRIVE_CLIENT_ID \
-            --dart-define=ONEDRIVE_REDIRECT_URI=$ONEDRIVE_REDIRECT_URI
+            --dart-define=GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID \
+            --dart-define=GOOGLE_REDIRECT_URI=$GOOGLE_REDIRECT_URI
     artifacts:
       - build/ios/iphoneos/*.app
       - build/ios/ipa/*.ipa

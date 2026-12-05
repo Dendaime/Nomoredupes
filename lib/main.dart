@@ -3,18 +3,18 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'core/dedup_engine.dart';
 import 'models/media_fingerprint.dart';
+import 'services/google_drive_service.dart';
 import 'services/local_cache_service.dart';
 import 'services/media_fingerprinter.dart';
-import 'services/onedrive_service.dart';
 import 'services/photo_library_service.dart';
 import 'services/supabase_index_service.dart';
 import 'services/sync_orchestrator.dart';
 
 const _supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const _supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
-const _onedriveClientId = String.fromEnvironment('ONEDRIVE_CLIENT_ID');
-const _onedriveRedirectUri = String.fromEnvironment(
-  'ONEDRIVE_REDIRECT_URI',
+const _googleClientId = String.fromEnvironment('GOOGLE_CLIENT_ID');
+const _googleRedirectUri = String.fromEnvironment(
+  'GOOGLE_REDIRECT_URI',
   defaultValue: 'nomoredupes://auth',
 );
 
@@ -35,7 +35,7 @@ class NomoredupesApp extends StatelessWidget {
       title: 'Nomoredupes',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF0A66C2),
+        colorSchemeSeed: const Color(0xFF1A73E8),
         useMaterial3: true,
       ),
       home: const PrototypeDashboardPage(),
@@ -55,7 +55,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
   final _cache = LocalCacheService();
   final _photoLibrary = PhotoLibraryService();
 
-  late final OneDriveService _oneDrive;
+  late final GoogleDriveService _googleDrive;
   late final SyncOrchestrator _orchestrator;
 
   List<DedupEvaluation> _evaluations = [];
@@ -63,20 +63,20 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
   DedupStatus? _activeFilter;
 
   bool _isBusy = false;
-  bool _oneDriveSignedIn = false;
+  bool _googleDriveSignedIn = false;
   SyncProgress? _progress;
 
   bool get _hasCloudCredentials =>
       _supabaseUrl.isNotEmpty &&
       _supabaseAnonKey.isNotEmpty &&
-      _onedriveClientId.isNotEmpty;
+      _googleClientId.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
-    _oneDrive = OneDriveService(
-      clientId: _onedriveClientId,
-      redirectUri: _onedriveRedirectUri,
+    _googleDrive = GoogleDriveService(
+      clientId: _googleClientId,
+      redirectUri: _googleRedirectUri,
     );
     final supabaseIndex = _supabaseUrl.isNotEmpty && _supabaseAnonKey.isNotEmpty
         ? SupabaseIndexService(Supabase.instance.client)
@@ -87,34 +87,34 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
       photoLibrary: _photoLibrary,
       fingerprinter: MediaFingerprinter(engine: _engine, cache: _cache),
       cache: _cache,
-      oneDrive: _oneDrive.isConfigured ? _oneDrive : null,
+      googleDrive: _googleDrive.isConfigured ? _googleDrive : null,
       supabaseIndex: supabaseIndex,
     );
 
-    _checkOneDriveSession();
+    _checkGoogleDriveSession();
     if (!_hasCloudCredentials) {
       _evaluations = _buildSimulatedEvaluations();
     }
   }
 
-  Future<void> _checkOneDriveSession() async {
-    if (!_oneDrive.isConfigured) return;
-    final token = await _oneDrive.getAccessToken();
+  Future<void> _checkGoogleDriveSession() async {
+    if (!_googleDrive.isConfigured) return;
+    final token = await _googleDrive.getAccessToken();
     if (mounted) {
-      setState(() => _oneDriveSignedIn = token != null && token.isNotEmpty);
+      setState(() => _googleDriveSignedIn = token != null && token.isNotEmpty);
     }
   }
 
-  Future<void> _signInOneDrive() async {
+  Future<void> _signInGoogleDrive() async {
     try {
-      final ok = await _oneDrive.signInWithPkce();
+      final ok = await _googleDrive.signInWithPkce();
       if (!mounted) return;
-      setState(() => _oneDriveSignedIn = ok);
+      setState(() => _googleDriveSignedIn = ok);
       _showMessage(
-        ok ? 'Sesión iniciada en OneDrive.' : 'Inicio de sesión cancelado.',
+        ok ? 'Sesión iniciada en Google Drive.' : 'Inicio de sesión cancelado.',
       );
     } catch (e) {
-      _showMessage('Error autenticando OneDrive: $e');
+      _showMessage('Error autenticando Google Drive: $e');
     }
   }
 
@@ -171,7 +171,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         processed: 0,
         total: queue.length,
         currentFileName: queue.first.localMedia.fileName,
-        stage: 'Subiendo a OneDrive',
+        stage: 'Subiendo a Google Drive',
       );
     });
 
@@ -199,11 +199,11 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
             updated[idx] = DedupEvaluation(
               localMedia: item.localMedia,
               matchedCloudMedia: item.localMedia.copyWith(
-                onedriveItemId: 'sim-${item.localMedia.localAssetId}',
-                onedrivePath: '/$remotePath',
+                cloudItemId: 'sim-${item.localMedia.localAssetId}',
+                cloudPath: '/$remotePath',
               ),
               status: DedupStatus.backedUpSafeToDelete,
-              reason: 'Subido e indexado en OneDrive (/$remotePath).',
+              reason: 'Subido e indexado en Google Drive (/$remotePath).',
               hammingDistance: 0,
               matchLayer: 'uploaded_now',
             );
@@ -266,16 +266,16 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
     }
   }
 
-  Future<void> _syncDelta() async {
+  Future<void> _syncChanges() async {
     if (!_hasCloudCredentials) {
-      _showMessage('Sync /delta simulado: índice en nube al día (0 cambios).');
+      _showMessage('Sync Google Drive simulado: índice en nube al día (0 cambios).');
       return;
     }
     try {
-      final changes = await _orchestrator.syncOneDriveDelta();
-      _showMessage('Sync /delta completado: $changes cambio(s) procesados.');
+      final changes = await _orchestrator.syncGoogleDriveChanges();
+      _showMessage('Sync Google Drive completado: $changes cambio(s) procesados.');
     } catch (e) {
-      _showMessage('Error en sync /delta: $e');
+      _showMessage('Error en sync /changes: $e');
     }
   }
 
@@ -319,7 +319,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
               if (cloud != null) ...[
                 const SizedBox(height: 8),
                 _DetailRow(
-                  label: 'En OneDrive',
+                  label: 'En Google Drive',
                   value:
                       '${cloud.fileName} (${cloud.width}×${cloud.height} · '
                       '${_formatMb(cloud.sizeBytes)} · ${cloud.qualityScore} pts)',
@@ -361,8 +361,8 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         hasExif: true,
         cameraModel: 'iPhone 15 Pro',
         capturedAt: DateTime(2025, 8, 10, 14, 30),
-        onedriveItemId: 'od-001',
-        onedrivePath: '/Pictures/2025/IMG_2025_001.HEIC',
+        cloudItemId: 'gd-001',
+        cloudPath: '/Nomoredupes/2025/08/IMG_2025_001.HEIC',
       ),
       MediaFingerprint(
         localAssetId: 'cloud-2',
@@ -374,8 +374,8 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         sha256: 'bbb222',
         phashPrimary: 0x1111111111111111,
         hasExif: false,
-        onedriveItemId: 'od-002',
-        onedrivePath: '/Pictures/WhatsApp/WA_2025_playa.jpg',
+        cloudItemId: 'gd-002',
+        cloudPath: '/Nomoredupes/2025/08/WA_2025_playa.jpg',
       ),
       MediaFingerprint(
         localAssetId: 'cloud-3',
@@ -391,8 +391,8 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         phashFrame85: 0x4444444444444444,
         hasExif: true,
         capturedAt: DateTime(2025, 9, 2, 20, 15),
-        onedriveItemId: 'od-003',
-        onedrivePath: '/Videos/2025/VID_2025_cumple.mov',
+        cloudItemId: 'gd-003',
+        cloudPath: '/Nomoredupes/2025/09/VID_2025_cumple.mov',
       ),
     ];
 
@@ -487,8 +487,8 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
         title: const Text('Nomoredupes'),
         actions: [
           IconButton(
-            tooltip: 'Sincronizar /delta OneDrive',
-            onPressed: _isBusy ? null : _syncDelta,
+            tooltip: 'Sincronizar cambios Google Drive',
+            onPressed: _isBusy ? null : _syncChanges,
             icon: const Icon(Icons.cloud_sync_outlined),
           ),
           IconButton(
@@ -511,7 +511,7 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
                 Expanded(
                   child: Text(
                     _hasCloudCredentials
-                        ? 'Modo Real · Espacio liberable: ${_formatMb(recoverableBytes)}'
+                        ? 'Google Drive · Espacio liberable: ${_formatMb(recoverableBytes)}'
                         : 'Modo Simulación · Espacio liberable: ${_formatMb(recoverableBytes)}',
                     style: const TextStyle(
                       fontSize: 12,
@@ -519,10 +519,10 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
                     ),
                   ),
                 ),
-                if (_hasCloudCredentials && !_oneDriveSignedIn)
+                if (_hasCloudCredentials && !_googleDriveSignedIn)
                   TextButton(
-                    onPressed: _signInOneDrive,
-                    child: const Text('Conectar OneDrive'),
+                    onPressed: _signInGoogleDrive,
+                    child: const Text('Conectar Google Drive'),
                   ),
               ],
             ),

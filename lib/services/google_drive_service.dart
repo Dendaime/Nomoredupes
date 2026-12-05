@@ -1,0 +1,272 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
+import 'package:http/http.dart' as http;
+
+/// Cliente Google Drive API v3:
+/// - OAuth 2.0 Authorization Code + PKCE (sin client secret en iOS)
+/// - Creación automática de carpetas Nomoredupes/YYYY/MM
+/// - Subida reanudable por fragmentos múltiplos de 256 KiB (5 MiB) para videos grandes
+/// - Sincronización incremental mediante Drive Changes API (pageToken)
+class GoogleDriveService {
+  GoogleDriveService({
+    required this.clientId,
+    required this.redirectUri,
+    FlutterSecureStorage? secureStorage,
+    http.Client? httpClient,
+  })  : _storage = secureStorage ?? const FlutterSecureStorage(),
+        _http = httpClient ?? http.Client();
+
+  static const _tokenKey = 'gdrive_access_token';
+  static const _refreshTokenKey = 'gdrive_refresh_token';
+  // 20 * 256 KiB = 5 MiB (requisito de alineación de Google Drive Resumable Upload)
+  static const uploadChunkSizeBytes = 20 * 256 * 1024;
+
+  final String clientId;
+  final String redirectUri;
+  final FlutterSecureStorage _storage;
+  final http.Client _http;
+
+  bool get isConfigured => clientId.isNotEmpty && redirectUri.isNotEmpty;
+
+  Future<String?> getAccessToken() => _storage.read(key: _tokenKey);
+
+  /// Inicia sesión OAuth 2.0 + PKCE con Google.
+  Future<bool> signInWithPkce() async {
+    if (!isConfigured) return false;
+
+    final codeVerifier = _generateCodeVerifier();
+    final codeChallenge = base64UrlEncode(
+      sha256.convert(utf8.encode(codeVerifier)).bytes,
+    ).replaceAll('=', '');
+
+    final authUrl = Uri.https(
+      'accounts.google.com',
+      '/o/oauth2/v2/auth',
+      {
+        'client_id': clientId,
+        'response_type': 'code',
+        'redirect_uri': redirectUri,
+        'scope': 'https://www.googleapis.com/auth/drive.file',
+        'access_type': 'offline',
+        'prompt': 'consent',
+        'code_challenge': codeChallenge,
+        'code_challenge_method': 'S256',
+      },
+    );
+
+    final callbackScheme = Uri.parse(redirectUri).scheme;
+    final result = await FlutterWebAuth2.authenticate(
+      url: authUrl.toString(),
+      callbackUrlScheme: callbackScheme,
+    );
+
+    final code = Uri.parse(result).queryParameters['code'];
+    if (code == null || code.isEmpty) return false;
+
+    final tokenResponse = await _http.post(
+      Uri.https('oauth2.googleapis.com', '/token'),
+      headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+      body: {
+        'client_id': clientId,
+        'grant_type': 'authorization_code',
+        'code': code,
+        'redirect_uri': redirectUri,
+        'code_verifier': codeVerifier,
+      },
+    );
+
+    if (tokenResponse.statusCode != 200) return false;
+
+    final payload = jsonDecode(tokenResponse.body) as Map<String, dynamic>;
+    await _storage.write(
+      key: _tokenKey,
+      value: payload['access_token'] as String?,
+    );
+    if (payload['refresh_token'] != null) {
+      await _storage.write(
+        key: _refreshTokenKey,
+        value: payload['refresh_token'] as String?,
+      );
+    }
+    return true;
+  }
+
+  /// Sube un archivo a Google Drive usando Resumable Upload por fragmentos de 5 MiB.
+  /// `remotePath` tiene formato `Nomoredupes/YYYY/MM/archivo.ext`.
+  Future<Map<String, dynamic>> uploadFile({
+    required File file,
+    required String remotePath,
+    void Function(int sentBytes, int totalBytes)? onProgress,
+  }) async {
+    final token = await getAccessToken();
+    if (token == null || token.isEmpty) {
+      throw StateError('No hay sesión activa de Google Drive.');
+    }
+
+    final segments = remotePath.split('/').where((s) => s.isNotEmpty).toList();
+    final fileName = segments.removeLast();
+    final parentId = await _ensureFolderPath(segments, token);
+
+    final totalBytes = await file.length();
+    final initRes = await _http.post(
+      Uri.parse(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable',
+      ),
+      headers: {
+        'Authorization': 'Bearer $token',
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Length': '$totalBytes',
+      },
+      body: jsonEncode({
+        'name': fileName,
+        if (parentId != null) 'parents': [parentId],
+      }),
+    );
+
+    if (initRes.statusCode != 200) {
+      throw HttpException(
+        'Error iniciando subida a Google Drive (${initRes.statusCode}): ${initRes.body}',
+      );
+    }
+
+    final uploadUrl = initRes.headers['location'];
+    if (uploadUrl == null || uploadUrl.isEmpty) {
+      throw StateError('Google Drive no devolvió cabecera Location.');
+    }
+
+    final raf = await file.open();
+    try {
+      var offset = 0;
+      Map<String, dynamic>? finalItem;
+      while (offset < totalBytes) {
+        final end = min(offset + uploadChunkSizeBytes, totalBytes);
+        final chunkLength = end - offset;
+        final chunk = await raf.read(chunkLength);
+
+        final res = await _http.put(
+          Uri.parse(uploadUrl),
+          headers: {
+            'Content-Length': '$chunkLength',
+            'Content-Range': 'bytes $offset-${end - 1}/$totalBytes',
+          },
+          body: chunk,
+        );
+
+        if (res.statusCode == 200 || res.statusCode == 201) {
+          finalItem = jsonDecode(res.body) as Map<String, dynamic>;
+        } else if (res.statusCode != 308) {
+          throw HttpException(
+            'Error subiendo fragmento ($offset-${end - 1}): ${res.statusCode} ${res.body}',
+          );
+        }
+
+        offset = end;
+        onProgress?.call(offset, totalBytes);
+      }
+
+      if (finalItem == null) {
+        throw StateError('La subida terminó sin devolver metadata de Drive.');
+      }
+      return finalItem;
+    } finally {
+      await raf.close();
+    }
+  }
+
+  /// Sincronización incremental de cambios en Google Drive (/drive/v3/changes).
+  Future<Map<String, dynamic>> fetchChanges({String? pageToken}) async {
+    final token = await getAccessToken();
+    if (token == null || token.isEmpty) {
+      throw StateError('No hay sesión activa de Google Drive.');
+    }
+
+    var effectiveToken = pageToken;
+    if (effectiveToken == null || effectiveToken.isEmpty) {
+      final startRes = await _http.get(
+        Uri.https('www.googleapis.com', '/drive/v3/changes/startPageToken'),
+        headers: {'Authorization': 'Bearer $token'},
+      );
+      if (startRes.statusCode != 200) {
+        throw HttpException(
+          'Error obteniendo startPageToken (${startRes.statusCode}): ${startRes.body}',
+        );
+      }
+      effectiveToken = (jsonDecode(startRes.body)
+          as Map<String, dynamic>)['startPageToken'] as String;
+    }
+
+    final res = await _http.get(
+      Uri.https('www.googleapis.com', '/drive/v3/changes', {
+        'pageToken': effectiveToken,
+        'fields': 'newStartPageToken,nextPageToken,changes(fileId,removed,file(id,name,trashed))',
+      }),
+      headers: {'Authorization': 'Bearer $token'},
+    );
+    if (res.statusCode != 200) {
+      throw HttpException(
+        'Error consultando /changes (${res.statusCode}): ${res.body}',
+      );
+    }
+    return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  Future<String?> _ensureFolderPath(List<String> folders, String token) async {
+    String? parentId;
+    for (final name in folders) {
+      final safeName = name.replaceAll("'", r"\'");
+      final query = [
+        "mimeType = 'application/vnd.google-apps.folder'",
+        "name = '$safeName'",
+        'trashed = false',
+        if (parentId != null) "'$parentId' in parents",
+      ].join(' and ');
+
+      final listRes = await _http.get(
+        Uri.https('www.googleapis.com', '/drive/v3/files', {
+          'q': query,
+          'fields': 'files(id,name)',
+          'pageSize': '1',
+        }),
+        headers: {'Authorization': 'Bearer $token'},
+      );
+
+      if (listRes.statusCode == 200) {
+        final files = (jsonDecode(listRes.body)
+            as Map<String, dynamic>)['files'] as List<dynamic>;
+        if (files.isNotEmpty) {
+          parentId = (files.first as Map<String, dynamic>)['id'] as String;
+          continue;
+        }
+      }
+
+      final createRes = await _http.post(
+        Uri.https('www.googleapis.com', '/drive/v3/files'),
+        headers: {
+          'Authorization': 'Bearer $token',
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({
+          'name': name,
+          'mimeType': 'application/vnd.google-apps.folder',
+          if (parentId != null) 'parents': [parentId],
+        }),
+      );
+      if (createRes.statusCode >= 200 && createRes.statusCode < 300) {
+        parentId =
+            (jsonDecode(createRes.body) as Map<String, dynamic>)['id'] as String;
+      }
+    }
+    return parentId;
+  }
+
+  String _generateCodeVerifier() {
+    final random = Random.secure();
+    final bytes = List<int>.generate(64, (_) => random.nextInt(256));
+    return base64UrlEncode(bytes).replaceAll('=', '');
+  }
+}

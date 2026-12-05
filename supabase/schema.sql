@@ -1,10 +1,12 @@
--- Nomoredupes · Esquema SQL para Supabase (PostgreSQL)
--- Incluye índice multimedia, estado delta de OneDrive, distancia de Hamming 64-bit y RPC de búsqueda multi-capa.
+-- Nomoredupes · Esquema SQL para Supabase (PostgreSQL) — Google Drive + Supabase
+-- Si ya ejecutaste la versión anterior de OneDrive, puedes limpiar primero con:
+--   drop table if exists public.cloud_media_index cascade;
+--   drop table if exists public.onedrive_sync_state cascade;
 
 create table if not exists public.cloud_media_index (
   id uuid primary key default gen_random_uuid(),
-  onedrive_item_id text unique not null,
-  onedrive_path text not null,
+  cloud_item_id text unique not null,
+  cloud_path text not null,
   file_name text not null,
   media_type text not null check (media_type in ('image', 'video')),
   mime_type text,
@@ -30,13 +32,12 @@ create index if not exists idx_cloud_media_phash on public.cloud_media_index (ph
 create index if not exists idx_cloud_media_captured on public.cloud_media_index (captured_at desc);
 create index if not exists idx_cloud_media_type_duration on public.cloud_media_index (media_type, duration_sec);
 
-create table if not exists public.onedrive_sync_state (
-  id text primary key default 'default',
-  delta_link text,
+create table if not exists public.cloud_sync_state (
+  id text primary key default 'gdrive_default',
+  sync_token text,
   last_synced_at timestamptz
 );
 
--- Trigger para mantener updated_at al día
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
@@ -52,7 +53,6 @@ create trigger trg_cloud_media_updated_at
 before update on public.cloud_media_index
 for each row execute function public.set_updated_at();
 
--- Distancia de Hamming entre dos huellas de 64 bits (bigint)
 create or replace function public.hamming_distance_64(a bigint, b bigint)
 returns int
 language sql
@@ -62,10 +62,6 @@ as $$
   select length(replace((a # b)::bit(64)::text, '0', ''));
 $$;
 
--- Búsqueda multi-capa:
--- 1) Exacta por SHA-256
--- 2) Perceptual en imágenes (phash_primary <= p_max_hamming)
--- 3) Perceptual en videos (duración ±0.5s y al menos 2 de 3 keyframes <= p_max_hamming)
 create or replace function public.find_similar_media(
   p_sha256 text,
   p_media_type text,
@@ -77,8 +73,8 @@ create or replace function public.find_similar_media(
 )
 returns table (
   id uuid,
-  onedrive_item_id text,
-  onedrive_path text,
+  cloud_item_id text,
+  cloud_path text,
   file_name text,
   media_type text,
   size_bytes bigint,
@@ -132,8 +128,8 @@ as $$
   )
   select
     id,
-    onedrive_item_id,
-    onedrive_path,
+    cloud_item_id,
+    cloud_path,
     file_name,
     media_type,
     size_bytes,

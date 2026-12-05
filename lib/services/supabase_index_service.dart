@@ -2,7 +2,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/media_fingerprint.dart';
 
-/// Servicio de acceso al índice multimedia y estado delta en Supabase.
+/// Servicio de acceso al índice multimedia y estado de sincronización en Supabase.
 class SupabaseIndexService {
   SupabaseIndexService(this._client);
 
@@ -35,23 +35,23 @@ class SupabaseIndexService {
   }) async {
     await _client.from('cloud_media_index').upsert(
           media.toSupabaseRow(uploadedFromDevice: uploadedFromDevice),
-          onConflict: 'onedrive_item_id',
+          onConflict: 'cloud_item_id',
         );
   }
 
-  Future<String?> getDeltaLink() async {
+  Future<String?> getSyncToken() async {
     final row = await _client
-        .from('onedrive_sync_state')
-        .select('delta_link')
-        .eq('id', 'default')
+        .from('cloud_sync_state')
+        .select('sync_token')
+        .eq('id', 'gdrive_default')
         .maybeSingle();
-    return row?['delta_link'] as String?;
+    return row?['sync_token'] as String?;
   }
 
-  Future<void> saveDeltaLink(String deltaLink) async {
-    await _client.from('onedrive_sync_state').upsert({
-      'id': 'default',
-      'delta_link': deltaLink,
+  Future<void> saveSyncToken(String syncToken) async {
+    await _client.from('cloud_sync_state').upsert({
+      'id': 'gdrive_default',
+      'sync_token': syncToken,
       'last_synced_at': DateTime.now().toUtc().toIso8601String(),
     });
   }

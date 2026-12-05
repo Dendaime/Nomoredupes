@@ -4,9 +4,9 @@ import 'package:photo_manager/photo_manager.dart';
 
 import '../core/dedup_engine.dart';
 import '../models/media_fingerprint.dart';
+import 'google_drive_service.dart';
 import 'local_cache_service.dart';
 import 'media_fingerprinter.dart';
-import 'onedrive_service.dart';
 import 'photo_library_service.dart';
 import 'supabase_index_service.dart';
 
@@ -29,16 +29,16 @@ class SyncProgress {
 
 /// Orquesta el flujo completo:
 /// 1) Escaneo de fototeca iOS + caché SQLite + consulta a Supabase + DedupEngine
-/// 2) Cola de subida a OneDrive (Nuevos + Reemplazos superiores) + upsert en Supabase
+/// 2) Cola de subida a Google Drive (Nuevos + Reemplazos superiores) + upsert en Supabase
 /// 3) Borrado nativo por lotes de archivos verificados + limpieza de caché
-/// 4) Sincronización incremental /delta de OneDrive
+/// 4) Sincronización incremental /changes de Google Drive
 class SyncOrchestrator {
   SyncOrchestrator({
     required this.engine,
     required this.photoLibrary,
     required this.fingerprinter,
     required this.cache,
-    this.oneDrive,
+    this.googleDrive,
     this.supabaseIndex,
   });
 
@@ -46,10 +46,10 @@ class SyncOrchestrator {
   final PhotoLibraryService photoLibrary;
   final MediaFingerprinter fingerprinter;
   final LocalCacheService cache;
-  final OneDriveService? oneDrive;
+  final GoogleDriveService? googleDrive;
   final SupabaseIndexService? supabaseIndex;
 
-  /// Construye la ruta remota ordenada por año y mes en OneDrive:
+  /// Construye la ruta remota ordenada por año y mes en Google Drive:
   /// `Nomoredupes/YYYY/MM/<fileName>`
   static String buildRemotePath(MediaFingerprint media) {
     final dt = media.capturedAt ?? DateTime.now();
@@ -59,7 +59,7 @@ class SyncOrchestrator {
     return 'Nomoredupes/$year/$month/$safeName';
   }
 
-  /// Filtra los elementos que deben subir a OneDrive (🔵 Nuevos y 🟡 Reemplazos).
+  /// Filtra los elementos que deben subir a Google Drive (🔵 Nuevos y 🟡 Reemplazos).
   static List<DedupEvaluation> selectUploadQueue(
     List<DedupEvaluation> evaluations,
   ) {
@@ -118,15 +118,15 @@ class SyncOrchestrator {
     return results;
   }
 
-  /// Sube a OneDrive la cola de archivos nuevos o reemplazos superiores y
+  /// Sube a Google Drive la cola de archivos nuevos o reemplazos superiores y
   /// registra sus huellas en Supabase.
   Future<List<DedupEvaluation>> processUploadQueue({
     required List<DedupEvaluation> evaluations,
     String deviceLabel = 'iPhone',
     void Function(SyncProgress progress)? onProgress,
   }) async {
-    if (oneDrive == null || supabaseIndex == null) {
-      throw StateError('OneDrive y Supabase deben estar configurados.');
+    if (googleDrive == null || supabaseIndex == null) {
+      throw StateError('Google Drive y Supabase deben estar configurados.');
     }
 
     final queue = selectUploadQueue(evaluations);
@@ -139,7 +139,7 @@ class SyncOrchestrator {
           processed: i,
           total: queue.length,
           currentFileName: item.localMedia.fileName,
-          stage: 'Subiendo a OneDrive',
+          stage: 'Subiendo a Google Drive',
         ),
       );
 
@@ -148,15 +148,15 @@ class SyncOrchestrator {
       if (file == null || !await file.exists()) continue;
 
       final remotePath = buildRemotePath(item.localMedia);
-      final driveItem = await oneDrive!.uploadFile(
+      final driveItem = await googleDrive!.uploadFile(
         file: file,
         remotePath: remotePath,
       );
 
       final itemId = driveItem['id']?.toString() ?? remotePath;
       final cloudRecord = item.localMedia.copyWith(
-        onedriveItemId: itemId,
-        onedrivePath: '/$remotePath',
+        cloudItemId: itemId,
+        cloudPath: '/$remotePath',
       );
 
       await supabaseIndex!.upsertCloudMedia(
@@ -172,7 +172,7 @@ class SyncOrchestrator {
           localMedia: item.localMedia,
           matchedCloudMedia: cloudRecord,
           status: DedupStatus.backedUpSafeToDelete,
-          reason: 'Subido e indexado en OneDrive (/$remotePath).',
+          reason: 'Subido e indexado en Google Drive (/$remotePath).',
           hammingDistance: 0,
           matchLayer: 'uploaded_now',
         );
@@ -199,20 +199,21 @@ class SyncOrchestrator {
     return deleted;
   }
 
-  /// Ejecuta una sincronización incremental contra OneDrive (/delta) y persiste el nuevo deltaLink.
-  Future<int> syncOneDriveDelta() async {
-    if (oneDrive == null || supabaseIndex == null) {
-      throw StateError('OneDrive y Supabase deben estar configurados.');
+  /// Ejecuta una sincronización incremental contra Google Drive (/changes) y persiste el token.
+  Future<int> syncGoogleDriveChanges() async {
+    if (googleDrive == null || supabaseIndex == null) {
+      throw StateError('Google Drive y Supabase deben estar configurados.');
     }
 
-    final currentLink = await supabaseIndex!.getDeltaLink();
-    final payload = await oneDrive!.fetchDelta(deltaLink: currentLink);
-    final items = (payload['value'] as List<dynamic>? ?? const []);
-    final nextDeltaLink = payload['@odata.deltaLink'] as String?;
+    final currentToken = await supabaseIndex!.getSyncToken();
+    final payload = await googleDrive!.fetchChanges(pageToken: currentToken);
+    final changes = (payload['changes'] as List<dynamic>? ?? const []);
+    final nextToken = (payload['newStartPageToken'] ??
+        payload['nextPageToken']) as String?;
 
-    if (nextDeltaLink != null && nextDeltaLink.isNotEmpty) {
-      await supabaseIndex!.saveDeltaLink(nextDeltaLink);
+    if (nextToken != null && nextToken.isNotEmpty) {
+      await supabaseIndex!.saveSyncToken(nextToken);
     }
-    return items.length;
+    return changes.length;
   }
 }
