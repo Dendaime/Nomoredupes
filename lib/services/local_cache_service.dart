@@ -58,6 +58,8 @@ class LocalCacheService {
     );
     if (rows.isEmpty) return null;
     final row = rows.first;
+    final cachedName = (row['file_name'] as String?)?.trim() ?? '';
+    if (cachedName.isEmpty) return null;
     return MediaFingerprint(
       localAssetId: row['local_asset_id'] as String,
       fileName: row['file_name'] as String,

@@ -636,13 +636,24 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
                     .contains(eval.localMedia.localAssetId);
 
                 return ListTile(
+                  titleAlignment: ListTileTitleAlignment.center,
                   onTap: () => _showDetailsSheet(eval),
-                  leading: _MediaThumbnail(
-                    assetId: eval.localMedia.localAssetId,
-                    isVideo: eval.localMedia.mediaType == MediaType.video,
-                    statusColor: _statusColor(eval.status),
+                  leading: GestureDetector(
+                    onTap: () => _openMediaPreview(eval),
+                    child: _MediaThumbnail(
+                      assetId: eval.localMedia.localAssetId,
+                      isVideo: eval.localMedia.mediaType == MediaType.video,
+                      statusColor: _statusColor(eval.status),
+                    ),
                   ),
-                  title: Text(eval.localMedia.fileName),
+                  title: Text(
+                    eval.localMedia.fileName.isEmpty
+                        ? 'Sin nombre'
+                        : eval.localMedia.fileName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                   subtitle: Text(
                     '${eval.reason}\n${_formatMb(eval.localMedia.sizeBytes)} · Calidad: ${eval.localMedia.qualityScore} pts',
                   ),
@@ -686,6 +697,14 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
     );
   }
 
+  void _openMediaPreview(DedupEvaluation eval) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _MediaPreviewPage(evaluation: eval),
+      ),
+    );
+  }
+
   Color _statusColor(DedupStatus status) {
     switch (status) {
       case DedupStatus.backedUpSafeToDelete:
@@ -697,6 +716,76 @@ class _PrototypeDashboardPageState extends State<PrototypeDashboardPage> {
       case DedupStatus.reviewRequired:
         return Colors.deepOrange;
     }
+  }
+}
+
+class _MediaPreviewPage extends StatefulWidget {
+  const _MediaPreviewPage({required this.evaluation});
+
+  final DedupEvaluation evaluation;
+
+  @override
+  State<_MediaPreviewPage> createState() => _MediaPreviewPageState();
+}
+
+class _MediaPreviewPageState extends State<_MediaPreviewPage> {
+  Uint8List? _imageBytes;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFullRes();
+  }
+
+  Future<void> _loadFullRes() async {
+    try {
+      final asset = await AssetEntity.fromId(
+        widget.evaluation.localMedia.localAssetId,
+      );
+      final bytes = await asset?.thumbnailDataWithSize(
+        const ThumbnailSize(1600, 1600),
+        quality: 92,
+      );
+      if (mounted) {
+        setState(() {
+          _imageBytes = bytes;
+          _loading = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = widget.evaluation.localMedia;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: Text(
+          media.fileName.isEmpty ? 'Vista previa' : media.fileName,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
+      body: Center(
+        child: _loading
+            ? const CircularProgressIndicator(color: Colors.white)
+            : _imageBytes == null
+                ? const Text(
+                    'Vista previa no disponible en modo simulación.',
+                    style: TextStyle(color: Colors.white70),
+                  )
+                : InteractiveViewer(
+                    minScale: 1.0,
+                    maxScale: 5.0,
+                    child: Image.memory(_imageBytes!, fit: BoxFit.contain),
+                  ),
+      ),
+    );
   }
 }
 
