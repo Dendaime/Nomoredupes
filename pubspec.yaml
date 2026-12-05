@@ -22,6 +22,7 @@ dependencies:
   path: ^1.9.1
   video_thumbnail: ^0.5.3
   share_plus: ^10.1.4
+  wakelock_plus: ^1.2.8
 
 dev_dependencies:
   flutter_test:

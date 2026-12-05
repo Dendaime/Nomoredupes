@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'core/dedup_engine.dart';
 import 'models/media_fingerprint.dart';
@@ -130,6 +131,16 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         _classifier.classifyHeuristic(media);
   }
 
+  Future<void> _setKeepAwake(bool enabled) async {
+    try {
+      if (enabled) {
+        await WakelockPlus.enable();
+      } else {
+        await WakelockPlus.disable();
+      }
+    } catch (_) {}
+  }
+
   Future<void> _classifyWithGeminiAi() async {
     if (_isBusy || !_classifier.hasVisionAi) return;
     final pending = _evaluations
@@ -145,6 +156,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
       return;
     }
 
+    await _setKeepAwake(true);
     setState(() {
       _isBusy = true;
       _progress = SyncProgress(
@@ -235,6 +247,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         'Clasificadas $classifiedCount fotos. Pausado por: $e',
       );
     } finally {
+      await _setKeepAwake(false);
       if (mounted) {
         setState(() {
           _isBusy = false;
@@ -267,6 +280,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
 
   Future<void> _runScan() async {
     if (_isBusy) return;
+    await _setKeepAwake(true);
     setState(() {
       _isBusy = true;
       _selectedIds.clear();
@@ -300,6 +314,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
     } catch (e) {
       _showMessage('Error al escanear: $e');
     } finally {
+      await _setKeepAwake(false);
       if (mounted) {
         setState(() {
           _isBusy = false;
@@ -335,6 +350,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
     if (_selectedIds.isEmpty || _isBusy) return;
     final idsToUpload = Set<String>.from(_selectedIds);
 
+    await _setKeepAwake(true);
     setState(() {
       _isBusy = true;
       _progress = SyncProgress(
@@ -390,6 +406,7 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
     } catch (e) {
       _showMessage('Error subiendo seleccionados: $e');
     } finally {
+      await _setKeepAwake(false);
       if (mounted) {
         setState(() {
           _isBusy = false;
