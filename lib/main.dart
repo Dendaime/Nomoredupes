@@ -502,7 +502,16 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
         _showMessage('No se pudieron preparar archivos para compartir.');
         return;
       }
-      await Share.shareXFiles(files);
+      final screenSize = MediaQuery.sizeOf(context);
+      await Share.shareXFiles(
+        files,
+        sharePositionOrigin: Rect.fromLTWH(
+          0,
+          0,
+          screenSize.width,
+          screenSize.height / 2,
+        ),
+      );
     } catch (e) {
       _showMessage('Error al compartir: $e');
     } finally {
@@ -1351,7 +1360,16 @@ class _MediaPreviewPageState extends State<_MediaPreviewPage> {
                     final asset = await AssetEntity.fromId(media.localAssetId);
                     final file = await (asset?.originFile ?? asset?.file);
                     if (file != null && await file.exists()) {
-                      await Share.shareXFiles([XFile(file.path)]);
+                      final screenSize = MediaQuery.sizeOf(context);
+                      await Share.shareXFiles(
+                        [XFile(file.path)],
+                        sharePositionOrigin: Rect.fromLTWH(
+                          0,
+                          0,
+                          screenSize.width,
+                          screenSize.height / 2,
+                        ),
+                      );
                     }
                   },
             icon: const Icon(Icons.ios_share),
