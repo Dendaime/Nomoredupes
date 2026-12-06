@@ -303,6 +303,70 @@ class GoogleDriveService {
     return parentId;
   }
 
+  /// Devuelve un access_token válido, renovándolo si es necesario.
+  Future<String?> getValidAccessToken({bool forceRefresh = false}) async {
+    if (!forceRefresh) {
+      final token = await getAccessToken();
+      if (token != null && token.isNotEmpty) return token;
+    }
+    return refreshAccessToken();
+  }
+
+  /// Obtiene la URL de miniatura generada por Google Drive (JPEG liviano ~20 KB).
+  Future<String?> getThumbnailUrl(String fileId) async {
+    var token = await getValidAccessToken();
+    if (token == null) return null;
+
+    Future<http.Response> fetchMeta(String t) => _http.get(
+          Uri.https('www.googleapis.com', '/drive/v3/files/$fileId', {
+            'fields': 'thumbnailLink',
+          }),
+          headers: {'Authorization': 'Bearer $t'},
+        );
+
+    var res = await fetchMeta(token);
+    if (res.statusCode == 401) {
+      token = await getValidAccessToken(forceRefresh: true);
+      if (token == null) return null;
+      res = await fetchMeta(token);
+    }
+    if (res.statusCode != 200) return null;
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    return data['thumbnailLink'] as String?;
+  }
+
+  /// Descarga los bytes de una foto en Google Drive para el visor con zoom.
+  Future<List<int>> downloadFileBytes(String fileId) async {
+    var token = await getValidAccessToken();
+    if (token == null) {
+      throw StateError('No hay sesión activa de Google Drive.');
+    }
+
+    Future<http.Response> fetchBytes(String t) => _http.get(
+          Uri.parse(buildMediaStreamUrl(fileId)),
+          headers: {'Authorization': 'Bearer $t'},
+        );
+
+    var res = await fetchBytes(token);
+    if (res.statusCode == 401) {
+      token = await getValidAccessToken(forceRefresh: true);
+      if (token == null) {
+        throw StateError('Sesión de Google Drive expirada.');
+      }
+      res = await fetchBytes(token);
+    }
+    if (res.statusCode != 200) {
+      throw HttpException('Error descargando archivo (${res.statusCode}).');
+    }
+    return res.bodyBytes;
+  }
+
+  String buildMediaStreamUrl(String fileId) =>
+      'https://www.googleapis.com/drive/v3/files/$fileId?alt=media';
+
+  String buildDriveWebViewUrl(String fileId) =>
+      'https://drive.google.com/file/d/$fileId/view';
+
   String _generateCodeVerifier() {
     final random = Random.secure();
     final bytes = List<int>.generate(64, (_) => random.nextInt(256));

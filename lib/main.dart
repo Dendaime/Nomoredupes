@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'core/dedup_engine.dart';
@@ -1190,23 +1192,34 @@ class _UniAlbumHomePageState extends State<UniAlbumHomePage> {
                     final item = visibleDrive[index];
                     final tag = _tagOf(item);
                     return ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: Colors.green.withValues(alpha: 0.15),
-                        child: Icon(
-                          item.mediaType == MediaType.video
-                              ? Icons.videocam
-                              : Icons.cloud_done,
-                          color: Colors.green.shade700,
-                        ),
+                      titleAlignment: ListTileTitleAlignment.center,
+                      onTap: item.cloudItemId == null
+                          ? null
+                          : () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) => _DriveMediaViewerPage(
+                                    media: item,
+                                    googleDrive: _googleDrive,
+                                  ),
+                                ),
+                              );
+                            },
+                      leading: _DriveThumbnail(
+                        fileId: item.cloudItemId,
+                        isVideo: item.mediaType == MediaType.video,
+                        googleDrive: _googleDrive,
                       ),
                       title: Text(
                         item.cloudPath ?? item.fileName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
                       ),
                       subtitle: Text(
                         '$tag · ${_yearMonthOf(item.capturedAt)} · ${_formatMb(item.sizeBytes)} · ${item.qualityScore} pts',
                       ),
+                      trailing: const Icon(Icons.chevron_right),
                     );
                   },
                 ),
@@ -1572,6 +1585,267 @@ class _DetailRow extends StatelessWidget {
         const SizedBox(height: 2),
         Text(value),
       ],
+    );
+  }
+}
+
+class _DriveThumbnail extends StatefulWidget {
+  const _DriveThumbnail({
+    required this.fileId,
+    required this.isVideo,
+    required this.googleDrive,
+  });
+
+  final String? fileId;
+  final bool isVideo;
+  final GoogleDriveService googleDrive;
+
+  static final Map<String, String?> _urlCache = {};
+
+  @override
+  State<_DriveThumbnail> createState() => _DriveThumbnailState();
+}
+
+class _DriveThumbnailState extends State<_DriveThumbnail> {
+  String? _thumbUrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final id = widget.fileId;
+    if (id == null || id.isEmpty) return;
+    if (_DriveThumbnail._urlCache.containsKey(id)) {
+      if (mounted) setState(() => _thumbUrl = _DriveThumbnail._urlCache[id]);
+      return;
+    }
+    try {
+      final url = await widget.googleDrive.getThumbnailUrl(id);
+      _DriveThumbnail._urlCache[id] = url;
+      if (mounted) setState(() => _thumbUrl = url);
+    } catch (_) {
+      _DriveThumbnail._urlCache[id] = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 52,
+      height: 52,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: _thumbUrl != null
+                ? Image.network(
+                    _thumbUrl!,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => _placeholder(),
+                  )
+                : _placeholder(),
+          ),
+          if (widget.isVideo)
+            const Center(
+              child: Icon(
+                Icons.play_circle_fill,
+                color: Colors.white70,
+                size: 22,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _placeholder() {
+    return Container(
+      color: Colors.green.withValues(alpha: 0.15),
+      child: Icon(
+        widget.isVideo ? Icons.videocam : Icons.cloud_done,
+        color: Colors.green.shade700,
+      ),
+    );
+  }
+}
+
+class _DriveMediaViewerPage extends StatefulWidget {
+  const _DriveMediaViewerPage({
+    required this.media,
+    required this.googleDrive,
+  });
+
+  final MediaFingerprint media;
+  final GoogleDriveService googleDrive;
+
+  @override
+  State<_DriveMediaViewerPage> createState() => _DriveMediaViewerPageState();
+}
+
+class _DriveMediaViewerPageState extends State<_DriveMediaViewerPage> {
+  Uint8List? _imageBytes;
+  VideoPlayerController? _videoController;
+  bool _loading = true;
+  String? _error;
+
+  bool get _isVideo => widget.media.mediaType == MediaType.video;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMedia();
+  }
+
+  @override
+  void dispose() {
+    _videoController?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadMedia() async {
+    final fileId = widget.media.cloudItemId;
+    if (fileId == null || fileId.isEmpty) {
+      setState(() {
+        _error = 'ID de Google Drive no disponible.';
+        _loading = false;
+      });
+      return;
+    }
+
+    try {
+      if (_isVideo) {
+        final token = await widget.googleDrive.getValidAccessToken();
+        if (token == null) {
+          throw StateError('Conecta Google Drive primero para reproducir videos.');
+        }
+        final controller = VideoPlayerController.networkUrl(
+          Uri.parse(widget.googleDrive.buildMediaStreamUrl(fileId)),
+          httpHeaders: {'Authorization': 'Bearer $token'},
+        );
+        await controller.initialize();
+        await controller.play();
+        if (mounted) {
+          setState(() {
+            _videoController = controller;
+            _loading = false;
+          });
+        }
+      } else {
+        final bytes = await widget.googleDrive.downloadFileBytes(fileId);
+        if (mounted) {
+          setState(() {
+            _imageBytes = Uint8List.fromList(bytes);
+            _loading = false;
+          });
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _openInDrive() async {
+    final fileId = widget.media.cloudItemId;
+    if (fileId == null) return;
+    final uri = Uri.parse(widget.googleDrive.buildDriveWebViewUrl(fileId));
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: Text(
+          widget.media.cloudPath ?? widget.media.fileName,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Abrir en Google Drive',
+            onPressed: _openInDrive,
+            icon: const Icon(Icons.open_in_new),
+          ),
+        ],
+      ),
+      body: Center(
+        child: _loading
+            ? const CircularProgressIndicator(color: Colors.white)
+            : _error != null
+                ? Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _error!,
+                          style: const TextStyle(color: Colors.white70),
+                          textAlign: TextAlign.center,
+                        ),
+                        const SizedBox(height: 16),
+                        FilledButton.icon(
+                          onPressed: _openInDrive,
+                          icon: const Icon(Icons.open_in_new),
+                          label: const Text('Abrir en Google Drive'),
+                        ),
+                      ],
+                    ),
+                  )
+                : _isVideo && _videoController != null
+                    ? Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          AspectRatio(
+                            aspectRatio: _videoController!.value.aspectRatio,
+                            child: VideoPlayer(_videoController!),
+                          ),
+                          VideoProgressIndicator(
+                            _videoController!,
+                            allowScrubbing: true,
+                          ),
+                          const SizedBox(height: 8),
+                          IconButton(
+                            iconSize: 44,
+                            color: Colors.white,
+                            onPressed: () {
+                              setState(() {
+                                if (_videoController!.value.isPlaying) {
+                                  _videoController!.pause();
+                                } else {
+                                  _videoController!.play();
+                                }
+                              });
+                            },
+                            icon: Icon(
+                              _videoController!.value.isPlaying
+                                  ? Icons.pause_circle_filled
+                                  : Icons.play_circle_filled,
+                            ),
+                          ),
+                        ],
+                      )
+                    : _imageBytes != null
+                        ? InteractiveViewer(
+                            minScale: 1.0,
+                            maxScale: 5.0,
+                            child: Image.memory(
+                              _imageBytes!,
+                              fit: BoxFit.contain,
+                            ),
+                          )
+                        : const SizedBox.shrink(),
+      ),
     );
   }
 }
